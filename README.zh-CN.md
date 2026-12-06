@@ -2,33 +2,26 @@
 
 [English](README.md)
 
-基于 [`sops`](https://github.com/getsops/sops) 与 [`age`](https://github.com/FiloSottile/age) 的轻量密钥与环境变量管理工具，支持按组按需注入、子进程输出自动脱敏，并附带 Agent Skill。
+用 `sops` + `age` 加密管理环境变量和 API Key，替代明文 `.zshenv` / `.env`。
+按需只注入单个命令或 CLI 所需的密钥，剥离无关变量并对输出自动脱敏。
 
-## 特性对比
+![sec demo](assets/demo.gif)
 
-| 能力 | `sec` | 原生 `sops` | `direnv` | 密码管理器 CLI |
-| --- | --- | --- | --- | --- |
-| 本地离线 `age` 加密 | 支持 | 支持 | 不支持 | 视产品而定 |
-| 分组 / 单键按需注入 | 支持 | 仅整文件 | 仅按目录 | 需手动维护映射 |
-| 剥离环境内无关密钥 | 支持 | 不支持 | 不支持 | 不支持 |
-| 输出流自动脱敏 | 支持（`stdout`/`stderr`） | 不支持 | 不支持 | 仅 `op run` |
-| 安全列出可用键名 | 仅键名与注释 | 全量解密输出 | — | 需解锁会话 |
-| 零第三方 Python 依赖 | 仅 Python 3 标准库 | 单二进制 | 单二进制 | 依赖账号 / 守护进程 |
+```console
+$ sec ls
+[llm]
+  OPENAI_API_KEY    # OpenAI API
+  DEEPSEEK_API_KEY  # DeepSeek API
 
-## 安全模型
+[ops]
+  DEPLOY_TOKEN      # Production deploy key
 
-- 密文保存于 `~/.config/secrets/env.sops.yaml`，由 `sops` 结合 `~/.config/sops/age/keys.txt`（`0600`）加解密。
-- `sec run` 与 `sec exec` 在内存中解密，从子进程环境中移除所有未选中的受管密钥，仅注入本次请求的变量。
-- `sec run` 跨读取分块边界扫描 `stdout` 和 `stderr`，将密钥原文、URL 编码与 Base64 形式替换为 `[REDACTED:<KEY>]`。
-- 以上机制用于在同一系统用户下缩小暴露面、避免密钥进入 shell 配置、Agent 上下文与日志；若需隔离不可信代码，应配合独立系统账号或沙箱使用。
+$ sec run ops -- sh -c 'echo "token=$DEPLOY_TOKEN"'
+token=[REDACTED:DEPLOY_TOKEN]
 
-## 依赖
-
-- Python 3.8+
-- `sops`
-- `age`（`age-keygen`）
-- 可选剪贴板工具（用于 `sec get -c`）：`wl-copy`（`--ttl` 需 `wl-paste`）、`pbcopy`、`xclip` 或 `xsel`
-- 可选 `direnv`（用于项目级 `.envrc` 自动加载）
+$ sec shim add codex llm      # codex 启动时动态注入 llm 组，改密钥无需重启 shell
+$ sec use ops && sec clear    # 临时导出到当前 shell 并一键清除
+```
 
 ## 安装
 
@@ -79,29 +72,6 @@ sec run github -- sh -c 'curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https:/
 # 5. 校验文件权限与加解密一致性
 sec check
 ```
-
-## 命令一览
-
-| 命令 | 用途 |
-| --- | --- |
-| `sec init [--force]` | 生成 `age` 密钥对、`.sops.yaml` 与初始加密文件 |
-| `sec ls [group] [--json] [--no-decrypt]` | 列出分组、键名与注释（不输出密钥值） |
-| `sec set <group> <KEY>` | 新增或轮换单个密钥（隐藏输入或从 stdin 读取） |
-| `sec unset <group> <KEY>` | 删除单个密钥（自动清理空分组） |
-| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
-| `sec edit` | 调用 `$EDITOR` 与 `sops` 直接编辑密文 |
-| `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |
-| `sec run <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
-| `sec exec <targets> -- <cmd...>` | 剥离无关受管密钥后直接 `execvpe` 透传 |
-| `sec shim <add \| ls \| rm> ...` | 在 `~/.local/bin` 中生成与管理透明 CLI 包装脚本 |
-| `sec env [--export \| --unset] [targets]` | 输出供 `eval "$(...)"` 使用的 `export`/`unset` 语句（裸命令仅限 `direnv` `.envrc`） |
-| `sec hook <zsh \| bash>` | 输出 shell 包装函数（`sec use`/`sec clear`）与 Tab 补全 |
-| `sec use <targets>` | 导出到当前 shell（需启用 `sec hook`） |
-| `sec clear [targets]` | 从当前 shell 清除已导出变量（需启用 `sec hook`） |
-| `sec shell <targets>` | 开启注入指定密钥的临时子 shell（设置 `SEC_SHELL`） |
-| `sec check` | 检查 `0600` 权限、解密状态与键名一致性 |
-
-`<targets>` 支持逗号分隔：`<group>`、`<KEY>`、`<group>.<KEY>` 或 `all`。
 
 ## 常见用法
 
@@ -157,6 +127,29 @@ eval "$(sec env llm)"
 
 通过 dotfiles 仓库同步 `~/.config/secrets/.sops.yaml` 与 `~/.config/secrets/env.sops.yaml`。将 `~/.config/sops/age/keys.txt` 排除在 Git 之外，并备份至密码管理器。
 
+## 命令一览
+
+| 命令 | 用途 |
+| --- | --- |
+| `sec init [--force]` | 生成 `age` 密钥对、`.sops.yaml` 与初始加密文件 |
+| `sec ls [group] [--json] [--no-decrypt]` | 列出分组、键名与注释（不输出密钥值） |
+| `sec set <group> <KEY>` | 新增或轮换单个密钥（隐藏输入或从 stdin 读取） |
+| `sec unset <group> <KEY>` | 删除单个密钥（自动清理空分组） |
+| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
+| `sec edit` | 调用 `$EDITOR` 与 `sops` 直接编辑密文 |
+| `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |
+| `sec run <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
+| `sec exec <targets> -- <cmd...>` | 剥离无关受管密钥后直接 `execvpe` 透传 |
+| `sec shim <add \| ls \| rm> ...` | 在 `~/.local/bin` 中生成与管理透明 CLI 包装脚本 |
+| `sec env [--export \| --unset] [targets]` | 输出供 `eval "$(...)"` 使用的 `export`/`unset` 语句（裸命令仅限 `direnv` `.envrc`） |
+| `sec hook <zsh \| bash>` | 输出 shell 包装函数（`sec use`/`sec clear`）与 Tab 补全 |
+| `sec use <targets>` | 导出到当前 shell（需启用 `sec hook`） |
+| `sec clear [targets]` | 从当前 shell 清除已导出变量（需启用 `sec hook`） |
+| `sec shell <targets>` | 开启注入指定密钥的临时子 shell（设置 `SEC_SHELL`） |
+| `sec check` | 检查 `0600` 权限、解密状态与键名一致性 |
+
+`<targets>` 支持逗号分隔：`<group>`、`<KEY>`、`<group>.<KEY>` 或 `all`。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -165,6 +158,32 @@ eval "$(sec env llm)"
 | `SOPS_AGE_KEY_FILE` | `~/.config/sops/age/keys.txt` | `age` 私钥路径 |
 | `SOPS_AGE_KEY` | — | 直接传给 `sops` 的内联 `age` 私钥 |
 | `XDG_BIN_HOME` | `~/.local/bin` | `install.sh` 与 `sec shim` 默认安装目录 |
+
+## 依赖
+
+- Python 3.8+（仅标准库）
+- `sops`
+- `age`（`age-keygen`）
+- 可选剪贴板工具（用于 `sec get -c`）：`wl-copy`（`--ttl` 需 `wl-paste`）、`pbcopy`、`xclip` 或 `xsel`
+- 可选 `direnv`（用于项目级 `.envrc` 自动加载）
+
+## 安全模型
+
+- 密文保存于 `~/.config/secrets/env.sops.yaml`，由 `sops` 结合 `~/.config/sops/age/keys.txt`（`0600`）加解密。
+- `sec run` 与 `sec exec` 在内存中解密，从子进程环境中移除所有未选中的受管密钥，仅注入本次请求的变量。
+- `sec run` 跨读取分块边界扫描 `stdout` 和 `stderr`，将密钥原文、URL 编码与 Base64 形式替换为 `[REDACTED:<KEY>]`。
+- 以上机制用于在同一系统用户下缩小暴露面、避免密钥进入 shell 配置、Agent 上下文与日志；若需隔离不可信代码，应配合独立系统账号或沙箱使用。
+
+## 特性对比
+
+| 能力 | `sec` | 原生 `sops` | `direnv` | 密码管理器 CLI |
+| --- | --- | --- | --- | --- |
+| 本地离线 `age` 加密 | 支持 | 支持 | 不支持 | 视产品而定 |
+| 分组 / 单键按需注入 | 支持 | 仅整文件 | 仅按目录 | 需手动维护映射 |
+| 剥离环境内无关密钥 | 支持 | 不支持 | 不支持 | 不支持 |
+| 输出流自动脱敏 | 支持（`stdout`/`stderr`） | 不支持 | 不支持 | 仅 `op run` |
+| 安全列出可用键名 | 仅键名与注释 | 全量解密输出 | — | 需解锁会话 |
+| 零第三方 Python 依赖 | 仅 Python 3 标准库 | 单二进制 | 单二进制 | 依赖账号 / 守护进程 |
 
 ## 许可证
 

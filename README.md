@@ -2,37 +2,30 @@
 
 [中文](README.zh-CN.md)
 
-Encrypted environment variable and secret manager built on [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age), with scoped injection, output redaction, and an agent skill.
+Keep API keys encrypted (`sops` + `age`) instead of plaintext `.zshenv` or `.env`.
+Inject only what a command needs, scrub unrelated secrets, and redact leaked output.
 
-## Why sec
+![sec demo](assets/demo.gif)
 
-| Capability | `sec` | Raw `sops` | `direnv` | Password manager CLI |
-| --- | --- | --- | --- | --- |
-| Offline `age` encryption | Yes | Yes | No | Varies |
-| Group / single-key scoping | Yes | Whole file only | Per directory | Manual mapping |
-| Unrelated secret scrubbing | Yes | No | No | No |
-| Output stream redaction | Yes (`stdout`/`stderr`) | No | No | `op run` only |
-| Safe key listing (`ls`) | Keys + comments only | All values decrypted | N/A | Requires unlock |
-| Zero external dependencies | Python 3 stdlib | Single binary | Single binary | Account / daemon |
+```console
+$ sec ls
+[llm]
+  OPENAI_API_KEY    # OpenAI API
+  DEEPSEEK_API_KEY  # DeepSeek API
 
-## Security Model
+[ops]
+  DEPLOY_TOKEN      # Production deploy key
 
-- Secrets are stored encrypted in `~/.config/secrets/env.sops.yaml` using `sops` and an `age` keypair at `~/.config/sops/age/keys.txt` (`0600`).
-- `sec run` and `sec exec` decrypt into memory, strip all unselected managed keys from the child environment, and inject only requested variables.
-- `sec run` scans `stdout` and `stderr` across chunk boundaries to mask raw, URL-encoded, and Base64 forms of injected secrets as `[REDACTED:<KEY>]`.
-- This prevents accidental leakage into shell profiles, agent context, and logs under the same OS user; full isolation from untrusted code requires a separate OS account or sandbox.
+$ sec run ops -- sh -c 'echo "token=$DEPLOY_TOKEN"'
+token=[REDACTED:DEPLOY_TOKEN]
 
-## Requirements
-
-- Python 3.8+
-- `sops`
-- `age` (`age-keygen`)
-- Optional clipboard tool for `sec get -c`: `wl-copy` (and `wl-paste` for `--ttl`), `pbcopy`, `xclip`, or `xsel`
-- Optional `direnv` for project `.envrc` integration
+$ sec shim add codex llm      # codex loads `llm` at launch; no shell restart on rotation
+$ sec use ops && sec clear    # temporary export into current shell, then unset
+```
 
 ## Install
 
-### Git + symlink (recommended for local hacking)
+### Git + symlink (recommended for local editing)
 
 ```bash
 git clone https://github.com/ZreXoc/sec.git
@@ -79,29 +72,6 @@ sec run github -- sh -c 'curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https:/
 # 5. Validate file permissions and encryption integrity
 sec check
 ```
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| `sec init [--force]` | Create `age` keypair, `.sops.yaml`, and starter encrypted file |
-| `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
-| `sec set <group> <KEY>` | Add or rotate a key (hidden prompt or stdin) |
-| `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
-| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
-| `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |
-| `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
-| `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
-| `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
-| `sec shim <add \| ls \| rm> ...` | Generate and manage transparent CLI wrappers in `~/.local/bin` |
-| `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
-| `sec hook <zsh \| bash>` | Print shell wrapper (`sec use`/`sec clear`) and tab completions |
-| `sec use <targets>` | Export targets into current shell (requires `sec hook`) |
-| `sec clear [targets]` | Unset targets from current shell (requires `sec hook`) |
-| `sec shell <targets>` | Spawn a subshell with selected keys injected (`SEC_SHELL` set) |
-| `sec check` | Verify `0600` permissions, decryption, and metadata consistency |
-
-`<targets>` accepts comma-separated entries: `<group>`, `<KEY>`, `<group>.<KEY>`, or `all`.
 
 ## Usage
 
@@ -157,6 +127,29 @@ eval "$(sec env llm)"
 
 Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via your dotfiles repository. Exclude `~/.config/sops/age/keys.txt` from Git and back it up in a password manager.
 
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `sec init [--force]` | Create `age` keypair, `.sops.yaml`, and starter encrypted file |
+| `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
+| `sec set <group> <KEY>` | Add or rotate a key (hidden prompt or stdin) |
+| `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
+| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
+| `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |
+| `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
+| `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
+| `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
+| `sec shim <add \| ls \| rm> ...` | Generate and manage transparent CLI wrappers in `~/.local/bin` |
+| `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
+| `sec hook <zsh \| bash>` | Print shell wrapper (`sec use`/`sec clear`) and tab completions |
+| `sec use <targets>` | Export targets into current shell (requires `sec hook`) |
+| `sec clear [targets]` | Unset targets from current shell (requires `sec hook`) |
+| `sec shell <targets>` | Spawn a subshell with selected keys injected (`SEC_SHELL` set) |
+| `sec check` | Verify `0600` permissions, decryption, and metadata consistency |
+
+`<targets>` accepts comma-separated entries: `<group>`, `<KEY>`, `<group>.<KEY>`, or `all`.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -165,6 +158,32 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | `SOPS_AGE_KEY_FILE` | `~/.config/sops/age/keys.txt` | Path to `age` private key file |
 | `SOPS_AGE_KEY` | — | Inline `age` identity passed through to `sops` |
 | `XDG_BIN_HOME` | `~/.local/bin` | Default directory for `install.sh` and `sec shim` |
+
+## Requirements
+
+- Python 3.8+ (stdlib only)
+- `sops`
+- `age` (`age-keygen`)
+- Optional clipboard tool for `sec get -c`: `wl-copy` (and `wl-paste` for `--ttl`), `pbcopy`, `xclip`, or `xsel`
+- Optional `direnv` for project `.envrc` integration
+
+## Security Model
+
+- Secrets are stored encrypted in `~/.config/secrets/env.sops.yaml` using `sops` and an `age` keypair at `~/.config/sops/age/keys.txt` (`0600`).
+- `sec run` and `sec exec` decrypt into memory, strip all unselected managed keys from the child environment, and inject only requested variables.
+- `sec run` scans `stdout` and `stderr` across chunk boundaries to mask raw, URL-encoded, and Base64 forms of injected secrets as `[REDACTED:<KEY>]`.
+- This prevents accidental leakage into shell profiles, agent context, and logs under the same OS user; full isolation from untrusted code requires a separate OS account or sandbox.
+
+## Comparison
+
+| Capability | `sec` | Raw `sops` | `direnv` | Password manager CLI |
+| --- | --- | --- | --- | --- |
+| Offline `age` encryption | Yes | Yes | No | Varies |
+| Group / single-key scoping | Yes | Whole file only | Per directory | Manual mapping |
+| Unrelated secret scrubbing | Yes | No | No | No |
+| Output stream redaction | Yes (`stdout`/`stderr`) | No | No | `op run` only |
+| Safe key listing (`ls`) | Keys + comments only | All values decrypted | N/A | Requires unlock |
+| Zero external dependencies | Python 3 stdlib | Single binary | Single binary | Account / daemon |
 
 ## License
 
