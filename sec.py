@@ -3,27 +3,13 @@
 
 from __future__ import annotations
 
-import argparse
-import base64
-import getpass
-import hashlib
-import json
 import os
-import pathlib
 import re
-import shlex
-import shutil
-import signal
-import stat
-import subprocess
 import sys
-import tempfile
-import threading
-import urllib.parse
 
 
-DEFAULT_SEC_FILE = pathlib.Path("~/.config/secrets/env.sops.yaml")
-DEFAULT_AGE_KEY_FILE = pathlib.Path("~/.config/sops/age/keys.txt")
+DEFAULT_SEC_FILE_STR = "~/.config/secrets/env.sops.yaml"
+DEFAULT_AGE_KEY_FILE_STR = "~/.config/sops/age/keys.txt"
 
 GROUP_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:\{\}\s*)?(?:#.*)?$")
 KEY_RE = re.compile(
@@ -42,21 +28,25 @@ SHIM_MARKER_RE = re.compile(
 
 
 def get_sec_file() -> pathlib.Path:
+    import pathlib
+
     raw = os.environ.get("SEC_FILE")
-    return (pathlib.Path(raw) if raw else DEFAULT_SEC_FILE).expanduser()
+    return pathlib.Path(raw or DEFAULT_SEC_FILE_STR).expanduser()
 
 
 def get_age_key_file() -> pathlib.Path:
+    import pathlib
+
     raw = os.environ.get("SOPS_AGE_KEY_FILE")
-    return (pathlib.Path(raw) if raw else DEFAULT_AGE_KEY_FILE).expanduser()
+    return pathlib.Path(raw or DEFAULT_AGE_KEY_FILE_STR).expanduser()
 
 
 def sops_env() -> dict[str, str]:
     env = os.environ.copy()
     if "SOPS_AGE_KEY_FILE" not in env:
-        age_key_file = get_age_key_file()
-        if age_key_file.exists():
-            env["SOPS_AGE_KEY_FILE"] = str(age_key_file)
+        age_key_file = os.path.expanduser(DEFAULT_AGE_KEY_FILE_STR)
+        if os.path.exists(age_key_file):
+            env["SOPS_AGE_KEY_FILE"] = age_key_file
     return env
 
 
@@ -66,6 +56,9 @@ def die(msg: str, code: int = 1) -> None:
 
 
 def extract_age_public_key(age_key_file: pathlib.Path) -> str:
+    import shutil
+    import subprocess
+
     if shutil.which("age-keygen"):
         proc = subprocess.run(
             ["age-keygen", "-y", str(age_key_file)],
@@ -85,6 +78,11 @@ def extract_age_public_key(age_key_file: pathlib.Path) -> str:
 
 
 def generate_age_keypair(age_key_file: pathlib.Path) -> None:
+    import pathlib
+    import shutil
+    import subprocess
+    import tempfile
+
     age_key_file.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(age_key_file.parent, 0o700)
 
@@ -164,11 +162,15 @@ def parse_yaml_meta(path: pathlib.Path) -> dict[str, list[tuple[str, str]]]:
 
 
 def decrypt_all(
-    sec_file: pathlib.Path,
+    sec_file: os.PathLike[str] | str,
 ) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, str]]]:
+    import json
+    import shutil
+    import subprocess
+
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
-    if not sec_file.exists():
+    if not os.path.exists(sec_file):
         die(f"secrets file not found: {sec_file}")
 
     proc = subprocess.run(
@@ -250,6 +252,11 @@ def split_run_command(remainder: list[str]) -> list[str]:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    import pathlib
+    import shutil
+    import subprocess
+    import tempfile
+
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
 
@@ -342,6 +349,10 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_ls(args: argparse.Namespace) -> int:
+    import json
+    import shutil
+    import subprocess
+
     sec_file = get_sec_file()
     if not sec_file.exists():
         die(f"secrets file not found: {sec_file}")
@@ -397,6 +408,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
 
 
 def cmd_edit(_args: argparse.Namespace) -> int:
+    import shutil
+
     sec_file = get_sec_file()
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
@@ -407,6 +420,11 @@ def cmd_edit(_args: argparse.Namespace) -> int:
 
 
 def cmd_set(args: argparse.Namespace) -> int:
+    import getpass
+    import json
+    import shutil
+    import subprocess
+
     sec_file = get_sec_file()
     group = args.group
     key = args.key
@@ -452,6 +470,9 @@ def cmd_set(args: argparse.Namespace) -> int:
 
 
 def cmd_unset(args: argparse.Namespace) -> int:
+    import json
+    import subprocess
+
     sec_file = get_sec_file()
     group = args.group
     key = args.key
@@ -485,6 +506,9 @@ def cmd_unset(args: argparse.Namespace) -> int:
 
 
 def copy_to_clipboard(value: str) -> str:
+    import shutil
+    import subprocess
+
     candidates: list[tuple[str, list[str]]] = []
 
     def add_candidate(backend: str, cmd: list[str]) -> None:
@@ -527,6 +551,9 @@ def copy_to_clipboard(value: str) -> str:
 
 
 def schedule_clipboard_clear(backend: str, value: str, ttl: int) -> None:
+    import hashlib
+    import subprocess
+
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
     cleaner_script = (
         "import hashlib, subprocess, sys, time\n"
@@ -632,6 +659,9 @@ def build_scoped_env(
 
 
 def build_redactor(selected: dict[str, str]) -> tuple[re.Pattern[bytes] | None, dict[bytes, bytes], int]:
+    import base64
+    import urllib.parse
+
     patterns: dict[bytes, bytes] = {}
     for key, val in selected.items():
         if len(val) < 6:
@@ -702,6 +732,10 @@ def stream_redacted(
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    import signal
+    import subprocess
+    import threading
+
     cmd = split_run_command(args.cmd)
     sec_file = get_sec_file()
     groups, flat = decrypt_all(sec_file)
@@ -753,11 +787,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     return rc
 
 
-def cmd_exec(args: argparse.Namespace) -> int:
-    cmd = split_run_command(args.cmd)
-    sec_file = get_sec_file()
+def run_exec(targets: str, raw_cmd: list[str]) -> int:
+    cmd = split_run_command(raw_cmd)
+    sec_file = os.path.expanduser(os.environ.get("SEC_FILE") or DEFAULT_SEC_FILE_STR)
     groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(args.targets, groups, flat)
+    selected = resolve_targets(targets, groups, flat)
 
     child_env = build_scoped_env(flat, selected)
     try:
@@ -767,6 +801,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
     except PermissionError:
         die(f"permission denied: {cmd[0]}", code=126)
     return 0
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    return run_exec(args.targets, args.cmd)
 
 
 def resolve_meta_keys(
@@ -803,6 +841,8 @@ def resolve_meta_keys(
 
 
 def cmd_env(args: argparse.Namespace) -> int:
+    import shlex
+
     sec_file = get_sec_file()
 
     if args.unset:
@@ -878,8 +918,10 @@ def parse_wrap_specs(raw_wraps: list[str]) -> list[tuple[str, str]]:
     return parsed
 
 
-def cmd_hook(args: argparse.Namespace) -> int:
-    wraps = parse_wrap_specs(args.wrap)
+def render_hook(shell: str, raw_wraps: list[str]) -> int:
+    import shlex
+
+    wraps = parse_wrap_specs(raw_wraps)
     print(
         """sec() {
   local _sec_sub="${1:-}"
@@ -901,7 +943,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
   esac
 }"""
     )
-    lookup_cmd = "whence -p" if args.shell == "zsh" else "type -P"
+    lookup_cmd = "whence -p" if shell == "zsh" else "type -P"
     for tool, targets in wraps:
         q_tool = shlex.quote(tool)
         q_targets = shlex.quote(targets)
@@ -919,9 +961,15 @@ def cmd_hook(args: argparse.Namespace) -> int:
   fi
 }}"""
         )
-    if args.shell == "zsh":
+    if shell == "zsh":
         print(
             r"""
+_sec_targets() {
+  local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
+  [[ -r "$_f" ]] || return 0
+  awk '/^sops:/{exit} /^[A-Za-z0-9_-]+:/{sub(/:.*/,""); print} /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+}
+
 _sec() {
   local -a subcmds targets
   subcmds=(
@@ -949,12 +997,12 @@ _sec() {
   case "${words[2]}" in
     shim)
       if (( CURRENT >= 4 )) && [[ "${words[3]}" != -* ]]; then
-        targets=(${(f)"$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"})
+        targets=(${(f)"$(_sec_targets)"})
         compadd -a targets
       fi
       ;;
     run|exec|env|use|clear|shell|get|ls|list)
-      targets=(${(f)"$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"})
+      targets=(${(f)"$(_sec_targets)"})
       compadd -a targets
       ;;
   esac
@@ -966,6 +1014,12 @@ fi"""
     else:
         print(
             r"""
+_sec_targets() {
+  local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
+  [ -r "$_f" ] || return 0
+  awk '/^sops:/{exit} /^[A-Za-z0-9_-]+:/{sub(/:.*/,""); print} /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+}
+
 _sec_complete() {
   local cur subcmd targets
   cur="${COMP_WORDS[COMP_CWORD]}"
@@ -977,12 +1031,12 @@ _sec_complete() {
   case "$subcmd" in
     shim)
       if [ "$COMP_CWORD" -ge 3 ] && [[ "${COMP_WORDS[2]:-}" != -* ]]; then
-        targets="$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"
+        targets="$(_sec_targets)"
         COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
       fi
       ;;
     run|exec|env|use|clear|shell|get|ls|list)
-      targets="$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"
+      targets="$(_sec_targets)"
       COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
       ;;
   esac
@@ -992,6 +1046,45 @@ if type complete >/dev/null 2>&1; then
 fi"""
         )
     return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    return render_hook(args.shell, args.wrap)
+
+
+def try_fast_hook(rest: list[str]) -> int | None:
+    if any(tok in ("-h", "--help") for tok in rest):
+        return None
+    wraps: list[str] = []
+    positionals: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            positionals.extend(rest[i + 1 :])
+            break
+        if tok in ("-w", "--wrap"):
+            if i + 1 >= len(rest):
+                return None
+            wraps.append(rest[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--wrap="):
+            wraps.append(tok[7:])
+            i += 1
+            continue
+        if tok.startswith("-w") and len(tok) > 2:
+            wraps.append(tok[2:])
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        positionals.append(tok)
+        i += 1
+
+    if len(positionals) != 1 or positionals[0] not in ("zsh", "bash"):
+        return None
+    return render_hook(positionals[0], wraps)
 
 
 def cmd_use(_args: argparse.Namespace) -> int:
@@ -1013,6 +1106,8 @@ def cmd_clear(_args: argparse.Namespace) -> int:
 
 
 def default_shim_bin_dir() -> pathlib.Path:
+    import pathlib
+
     return pathlib.Path(os.environ.get("XDG_BIN_HOME") or "~/.local/bin").expanduser()
 
 
@@ -1029,6 +1124,8 @@ def read_shim_target(path: pathlib.Path) -> str | None:
 
 
 def render_shim_script(target_spec: str) -> str:
+    import shlex
+
     return (
         "#!/bin/sh\n"
         f"# sec-shim: {target_spec}\n"
@@ -1037,11 +1134,13 @@ def render_shim_script(target_spec: str) -> str:
 
 
 def cmd_shim_exec(raw_args: list[str]) -> int:
+    import shutil
+
     if len(raw_args) < 2:
         die("usage: sec _shim <self-path> <targets> [args...]", code=2)
 
     self_path, target_spec, *tool_args = raw_args
-    tool_name = pathlib.Path(self_path).name
+    tool_name = os.path.basename(self_path)
     if os.path.sep not in self_path and (os.altsep is None or os.altsep not in self_path):
         resolved_self = shutil.which(self_path) or self_path
     else:
@@ -1060,9 +1159,10 @@ def cmd_shim_exec(raw_args: list[str]) -> int:
     if not real_bin:
         die(f"{tool_name}: underlying binary not found in PATH", code=127)
 
-    sec_file = get_sec_file()
-    has_age = "SOPS_AGE_KEY" in os.environ or get_age_key_file().exists()
-    if sec_file.is_file() and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
+    sec_file = os.path.expanduser(os.environ.get("SEC_FILE") or DEFAULT_SEC_FILE_STR)
+    age_key_file = os.path.expanduser(os.environ.get("SOPS_AGE_KEY_FILE") or DEFAULT_AGE_KEY_FILE_STR)
+    has_age = "SOPS_AGE_KEY" in os.environ or os.path.exists(age_key_file)
+    if os.path.isfile(sec_file) and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
         groups, flat = decrypt_all(sec_file)
         selected = resolve_targets(target_spec, groups, flat)
         child_env = build_scoped_env(flat, selected)
@@ -1083,6 +1183,9 @@ def cmd_shim_exec(raw_args: list[str]) -> int:
 
 
 def shim_add(tool: str, targets: list[str], raw_bin_dir: str, force: bool) -> int:
+    import pathlib
+    import tempfile
+
     if not VALID_TOOL_RE.match(tool) or tool == "sec":
         die(f"invalid shim tool name: {tool!r}")
 
@@ -1122,6 +1225,8 @@ def shim_add(tool: str, targets: list[str], raw_bin_dir: str, force: bool) -> in
 
 
 def shim_ls(raw_bin_dir: str) -> int:
+    import pathlib
+
     bin_dir = pathlib.Path(raw_bin_dir).expanduser()
     if not bin_dir.is_dir():
         print(f"No shims found in {bin_dir}.")
@@ -1144,6 +1249,8 @@ def shim_ls(raw_bin_dir: str) -> int:
 
 
 def shim_rm(tool: str, raw_bin_dir: str) -> int:
+    import pathlib
+
     if not VALID_TOOL_RE.match(tool):
         die(f"invalid shim tool name: {tool!r}")
 
@@ -1197,6 +1304,11 @@ def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
 
 
 def cmd_import(args: argparse.Namespace) -> int:
+    import json
+    import pathlib
+    import shutil
+    import subprocess
+
     group = args.group
     if not VALID_GROUP_RE.match(group):
         die(f"invalid group name: {group!r}")
@@ -1325,6 +1437,9 @@ def cmd_shell(args: argparse.Namespace) -> int:
 
 
 def cmd_check(_args: argparse.Namespace) -> int:
+    import shutil
+    import stat
+
     errors: list[str] = []
     sec_file = get_sec_file()
     age_key_file = get_age_key_file()
@@ -1386,6 +1501,8 @@ def cmd_check(_args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="sec",
         description="Manage encrypted sops/age environment variables and inject them per command.",
@@ -1505,8 +1622,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "_shim":
-        return cmd_shim_exec(raw_argv[1:])
+    if raw_argv:
+        subcmd = raw_argv[0]
+        if subcmd == "_shim":
+            return cmd_shim_exec(raw_argv[1:])
+        if subcmd == "hook":
+            rc = try_fast_hook(raw_argv[1:])
+            if rc is not None:
+                return rc
+        elif subcmd == "exec" and len(raw_argv) >= 2 and not raw_argv[1].startswith("-"):
+            return run_exec(raw_argv[1], raw_argv[2:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return args.func(args)

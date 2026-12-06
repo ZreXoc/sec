@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -651,6 +652,98 @@ class SecCliTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), f"A={tok_a} B= ARGS=--help -x")
+
+    def test_hook_targets_completion_and_cli_fast_paths(self) -> None:
+        self.init_store()
+        secret_a = "comp-fastpath-secret-987"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=secret_a + "\n").returncode, 0)
+
+        env = self.base_env.copy()
+        env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{env.get('PATH', '')}"
+
+        # Fast-path hook flags & argparse fallbacks
+        hook_help = self.run_sec("hook", "--help")
+        self.assertEqual(hook_help.returncode, 0)
+        self.assertIn("--wrap", hook_help.stdout)
+
+        hook_zsh_help = self.run_sec("hook", "zsh", "--help")
+        self.assertEqual(hook_zsh_help.returncode, 0)
+        self.assertIn("--wrap", hook_zsh_help.stdout)
+
+        bad_shell = self.run_sec("hook", "fish")
+        self.assertNotEqual(bad_shell.returncode, 0)
+        self.assertIn("invalid choice", bad_shell.stderr)
+
+        missing_wrap = self.run_sec("hook", "-w")
+        self.assertNotEqual(missing_wrap.returncode, 0)
+
+        flag_first = self.run_sec("hook", "-w", "mytool:svc_a", "zsh")
+        self.assertEqual(flag_first.returncode, 0, flag_first.stderr)
+        self.assertIn("mytool()", flag_first.stdout)
+
+        eq_wrap = self.run_sec("hook", "--wrap=mytool:svc_a", "bash")
+        self.assertEqual(eq_wrap.returncode, 0, eq_wrap.stderr)
+        self.assertIn("mytool()", eq_wrap.stdout)
+
+        exec_help = self.run_sec("exec", "--help")
+        self.assertEqual(exec_help.returncode, 0)
+        self.assertIn("targets", exec_help.stdout)
+
+        exec_ok = self.run_sec(
+            "exec",
+            "svc_a",
+            "--",
+            sys.executable,
+            "-c",
+            "import os; print(os.environ.get('TOKEN_A', ''))",
+        )
+        self.assertEqual(exec_ok.returncode, 0, exec_ok.stderr)
+        self.assertEqual(exec_ok.stdout.strip(), secret_a)
+
+        # Quoted keys + sops trailer exclusion in awk completion helper
+        quoted_file = self.root / "quoted.sops.yaml"
+        quoted_file.write_text(
+            "grp_q:\n"
+            '  "DOUBLE_KEY": ENC[AES256_GCM,data:abc]\n'
+            "  'SINGLE_KEY': ENC[AES256_GCM,data:def]\n"
+            "sops:\n"
+            "  lastmodified: '2026-01-01T00:00:00Z'\n",
+            encoding="utf-8",
+        )
+        missing_file = self.root / "does-not-exist.sops.yaml"
+
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            script = (
+                f'eval "$(command sec hook {shell_name})"\n'
+                '_sec_targets\n'
+                'echo "---QUOTED---"\n'
+                f'SEC_FILE="{quoted_file}" _sec_targets\n'
+                'echo "---MISSING---"\n'
+                f'SEC_FILE="{missing_file}" _sec_targets\n'
+            )
+            proc = subprocess.run(
+                [shell_path, "-u", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            real_part, rest = proc.stdout.split("---QUOTED---\n", 1)
+            quoted_part, missing_part = rest.split("---MISSING---\n", 1)
+
+            real_lines = real_part.splitlines()
+            self.assertIn("svc_a", real_lines)
+            self.assertIn("TOKEN_A", real_lines)
+            self.assertNotIn("sops", real_lines)
+            self.assertNotIn("lastmodified", real_lines)
+            self.assertNotIn(secret_a, proc.stdout)
+
+            quoted_lines = quoted_part.splitlines()
+            self.assertEqual(quoted_lines, ["grp_q", "DOUBLE_KEY", "SINGLE_KEY"])
+            self.assertEqual(missing_part.strip(), "")
 
 
 if __name__ == "__main__":
