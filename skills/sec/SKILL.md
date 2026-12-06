@@ -1,0 +1,66 @@
+---
+name: sec
+description: >
+  Manage encrypted environment variables and API keys with `sec` (backed by
+  `sops` and `age`) instead of plaintext shell exports. Trigger whenever a task
+  needs API keys, tokens, or secrets; invokes a CLI or script requiring
+  credentials; asks what secrets or env vars are configured; or sets up,
+  rotates, exports via `direnv`, or troubleshoots `sec` / `sops` / `age`
+  secret management (包括管理 API key、环境变量、密钥注入与轮换).
+---
+
+# `sec` Secret Management
+
+Use `sec` to inspect available secret names, inject only the required credentials into subprocesses, and keep plaintext secrets out of shell profiles, logs, and conversation history.
+
+## Security Rules
+
+- Store secrets only in `~/.config/secrets/env.sops.yaml` (via `sec`), never in `~/.zshenv`, `~/.bashrc`, `.env` files committed to Git, or agent prompts.
+- Never read or print `~/.config/sops/age/keys.txt` or plaintext values from `env.sops.yaml`.
+- Never run `sops --decrypt`, `sec get --print`, or `DIRENV_IN_ENVRC=1 sec env` unless the user explicitly asks to view a secret.
+
+## Agent Workflow
+
+1. **Discover available keys (safe, never prints values)**
+
+   ```bash
+   sec ls
+   sec ls --json
+   sec ls <group>
+   ```
+
+2. **Run commands with scoped injection + output redaction**
+
+   Pass a comma-separated list of groups, keys, `group.KEY`, or `all` before `--`:
+
+   ```bash
+   sec run <group|KEY,...> -- <cmd...>
+   ```
+
+   When referencing injected variables inside shell commands, wrap the inner command in `sh -c '...'` with single quotes so the outer shell does not expand `$VAR` early:
+
+   ```bash
+   sec run github -- sh -c 'curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user'
+   ```
+
+   `sec run` scrubs all other managed keys from the child environment and redacts raw, URL-encoded, and Base64 forms of injected secrets from `stdout` and `stderr` as `[REDACTED:<KEY>]`.
+
+3. **Interactive passthrough (`sec exec`)**
+
+   Use `sec exec <targets> -- <cmd...>` only for wrapper scripts or interactive TUI programs that require direct TTY/PTY ownership and signal passthrough without pipe capture.
+
+4. **Verify configuration health**
+
+   ```bash
+   sec check
+   ```
+
+## Human Management Reference
+
+- **First-time setup**: `sec init` (creates `age` keypair, `.sops.yaml`, and starter encrypted file)
+- **Set or rotate one key**: `sec set <group> <KEY>` (prompts without echo, or reads from `stdin`)
+- **Remove a key**: `sec unset <group> <KEY>`
+- **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
+- **Copy one value to clipboard**: `sec get -c <KEY>`
+- **Directory-scoped `direnv`**: put `eval "$(sec env <group|KEY>)"` inside `.envrc`, then run `direnv allow`
+- **CLI shims**: place a thin wrapper in `~/.local/bin/<tool>` calling `exec sec exec <group> -- "$real_bin" "$@"` so changes take effect immediately without restarting shells

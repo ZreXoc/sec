@@ -1,0 +1,12 @@
+*.sops.yaml
+*.sops.yml
+*.sops.json
+*.sops.env
+keys.txt
+.env
+.env.*
+.envrc
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

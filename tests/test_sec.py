@@ -1,0 +1,244 @@
+"""Unit and integration tests for `sec` using isolated temporary stores."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pathlib
+import stat
+import subprocess
+import tempfile
+import unittest
+import urllib.parse
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SEC_BIN = REPO_ROOT / "bin" / "sec"
+
+
+class SecCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmpdir.name)
+        self.age_key_file = self.root / "sops" / "age" / "keys.txt"
+        self.sec_file = self.root / "secrets" / "env.sops.yaml"
+        self.sops_cfg = self.sec_file.parent / ".sops.yaml"
+
+        self.base_env = os.environ.copy()
+        self.base_env.pop("SOPS_AGE_KEY", None)
+        self.base_env.pop("DIRENV_IN_ENVRC", None)
+        self.base_env["SEC_FILE"] = str(self.sec_file)
+        self.base_env["SOPS_AGE_KEY_FILE"] = str(self.age_key_file)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def run_sec(
+        self,
+        *args: str,
+        stdin_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = self.base_env.copy()
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(SEC_BIN), *args],
+            input=stdin_text,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def init_store(self) -> None:
+        res = self.run_sec("init")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_init_creates_expected_files_permissions_and_is_idempotent(self) -> None:
+        res = self.run_sec("init")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("age1", res.stdout)
+        self.assertNotIn("AGE-SECRET-KEY-", res.stdout)
+
+        self.assertTrue(self.age_key_file.exists())
+        self.assertTrue(self.sops_cfg.exists())
+        self.assertTrue(self.sec_file.exists())
+
+        self.assertEqual(stat.S_IMODE(self.age_key_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.sops_cfg.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(self.sec_file.stat().st_mode), 0o600)
+
+        chk = self.run_sec("check")
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertEqual(chk.stdout.strip(), "OK: 1 groups, 1 keys")
+
+        # Add a custom key, then re-run `sec init` without --force: custom key must remain.
+        r_set = self.run_sec("set", "llm", "CUSTOM_KEY", stdin_text="my-secret-12345\n")
+        self.assertEqual(r_set.returncode, 0, r_set.stderr)
+
+        res2 = self.run_sec("init")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("existing", res2.stdout)
+
+        ls_res = self.run_sec("ls")
+        self.assertEqual(ls_res.returncode, 0, ls_res.stderr)
+        self.assertIn("CUSTOM_KEY", ls_res.stdout)
+
+    def test_set_unset_and_check_consistency(self) -> None:
+        self.init_store()
+
+        r1 = self.run_sec("set", "ops", "API_ONE", stdin_text="val-one-secret-111\n")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_sec("set", "ops", "API_TWO", stdin_text="val-two-secret-222\n")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        r3 = self.run_sec("set", "solo", "SOLO_KEY", stdin_text="val-solo-secret-333\n")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+
+        chk = self.run_sec("check")
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertEqual(chk.stdout.strip(), "OK: 3 groups, 4 keys")
+
+        # Remove one key from a multi-key group
+        u1 = self.run_sec("unset", "ops", "API_ONE")
+        self.assertEqual(u1.returncode, 0, u1.stderr)
+        self.assertIn("Removed ops.API_ONE", u1.stdout)
+
+        # Remove the only key in `solo` group (also removes empty group)
+        u2 = self.run_sec("rm", "solo", "SOLO_KEY")
+        self.assertEqual(u2.returncode, 0, u2.stderr)
+
+        chk2 = self.run_sec("check")
+        self.assertEqual(chk2.returncode, 0, chk2.stderr)
+        self.assertEqual(chk2.stdout.strip(), "OK: 2 groups, 2 keys")
+
+    def test_ls_variants_never_expose_secrets_or_enc_comments(self) -> None:
+        self.init_store()
+        secret = "super-secret-value-987654"
+        self.assertEqual(self.run_sec("set", "llm", "MY_TOKEN", stdin_text=secret + "\n").returncode, 0)
+
+        r_all = self.run_sec("ls")
+        self.assertEqual(r_all.returncode, 0, r_all.stderr)
+        self.assertIn("[default]", r_all.stdout)
+        self.assertIn("[llm]", r_all.stdout)
+        self.assertIn("MY_TOKEN", r_all.stdout)
+        self.assertIn("Replace or remove this placeholder", r_all.stdout)
+        self.assertNotIn(secret, r_all.stdout)
+        self.assertNotIn("replace-me", r_all.stdout)
+        self.assertNotIn("ENC[", r_all.stdout)
+
+        r_grp = self.run_sec("ls", "llm")
+        self.assertEqual(r_grp.returncode, 0, r_grp.stderr)
+        self.assertIn("[llm]", r_grp.stdout)
+        self.assertNotIn("[default]", r_grp.stdout)
+
+        r_json = self.run_sec("ls", "--json")
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        data = json.loads(r_json.stdout)
+        self.assertIn("llm", data["groups"])
+        self.assertEqual(data["groups"]["llm"][0]["key"], "MY_TOKEN")
+        self.assertNotIn(secret, r_json.stdout)
+
+        r_nodec = self.run_sec("ls", "--no-decrypt")
+        self.assertEqual(r_nodec.returncode, 0, r_nodec.stderr)
+        self.assertIn("EXAMPLE_KEY", r_nodec.stdout)
+        self.assertIn("MY_TOKEN", r_nodec.stdout)
+        self.assertNotIn("ENC[", r_nodec.stdout)
+        self.assertNotIn(secret, r_nodec.stdout)
+
+    def test_get_and_env_safety_guards(self) -> None:
+        self.init_store()
+        secret = "guard-secret-value-abc123"
+        self.assertEqual(self.run_sec("set", "llm", "GUARD_KEY", stdin_text=secret + "\n").returncode, 0)
+
+        # Bare `sec get KEY` must refuse and exit 2
+        r_bare = self.run_sec("get", "GUARD_KEY")
+        self.assertEqual(r_bare.returncode, 2)
+        self.assertEqual(r_bare.stdout, "")
+        self.assertNotIn(secret, r_bare.stderr)
+
+        # `sec get --print KEY` when stdout is piped (non-TTY) must refuse and exit 2
+        r_print = self.run_sec("get", "--print", "GUARD_KEY")
+        self.assertEqual(r_print.returncode, 2)
+        self.assertEqual(r_print.stdout, "")
+        self.assertNotIn(secret, r_print.stderr)
+
+        # `sec env` without DIRENV_IN_ENVRC=1 must refuse and exit 2
+        r_env_blocked = self.run_sec("env", "llm")
+        self.assertEqual(r_env_blocked.returncode, 2)
+        self.assertEqual(r_env_blocked.stdout, "")
+        self.assertNotIn(secret, r_env_blocked.stderr)
+
+        # Inside direnv, `sec env` emits valid export lines
+        r_env_ok = self.run_sec("env", "llm", extra_env={"DIRENV_IN_ENVRC": "1"})
+        self.assertEqual(r_env_ok.returncode, 0, r_env_ok.stderr)
+        self.assertEqual(r_env_ok.stdout.strip(), f"export GUARD_KEY={secret}")
+
+    def test_run_scoping_scrubbing_exit_code_and_chunk_redaction(self) -> None:
+        self.init_store()
+        tok_a = "tokA/part+one=xyz987"
+        tok_b = "tokB_other_group_secret_456"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=tok_a + "\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text=tok_b + "\n").returncode, 0)
+
+        # Inherited TOKEN_B in parent environment must be scrubbed when running only `svc_a`
+        script = (
+            "import base64, os, sys, urllib.parse\n"
+            "assert os.environ.get('TOKEN_A'), 'missing TOKEN_A'\n"
+            "assert 'TOKEN_B' not in os.environ, 'TOKEN_B leaked from parent env'\n"
+            "assert 'EXAMPLE_KEY' not in os.environ, 'EXAMPLE_KEY leaked'\n"
+            "s = os.environ['TOKEN_A']\n"
+            "pad = 'X' * 4088\n"
+            "uq = urllib.parse.quote(s, safe='')\n"
+            "b64 = base64.b64encode(s.encode()).decode()\n"
+            "sys.stdout.write(pad + s + '|u=' + uq + '|b=' + b64 + '\\n')\n"
+            "sys.stderr.write('err:' + pad + s + '|' + b64 + '\\n')\n"
+            "sys.exit(42)\n"
+        )
+        res = self.run_sec(
+            "run",
+            "svc_a",
+            "--",
+            "python3",
+            "-c",
+            script,
+            extra_env={"TOKEN_B": tok_b, "EXAMPLE_KEY": "replace-me"},
+        )
+        self.assertEqual(res.returncode, 42)
+
+        for stream_name, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+            self.assertNotIn(tok_a, text, f"raw secret leaked on {stream_name}")
+            self.assertNotIn(urllib.parse.quote(tok_a, safe=""), text, f"urlencoded leaked on {stream_name}")
+            self.assertNotIn(base64.b64encode(tok_a.encode()).decode(), text, f"b64 leaked on {stream_name}")
+            self.assertIn("[REDACTED:TOKEN_A]", text)
+
+        self.assertEqual(res.stdout.count("[REDACTED:TOKEN_A]"), 3)
+        self.assertEqual(res.stderr.count("[REDACTED:TOKEN_A]"), 2)
+
+    def test_exec_injects_selected_and_scrubs_unselected(self) -> None:
+        self.init_store()
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text="alpha-secret-111\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text="beta-secret-222\n").returncode, 0)
+
+        res = self.run_sec(
+            "exec",
+            "svc_a",
+            "--",
+            "python3",
+            "-c",
+            "import os; print(os.environ.get('TOKEN_A') == 'alpha-secret-111', 'TOKEN_B' in os.environ)",
+            extra_env={"TOKEN_B": "beta-secret-222"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "True False")
+
+    def test_check_fails_on_loose_permissions(self) -> None:
+        self.init_store()
+        os.chmod(self.sec_file, 0o644)
+        res = self.run_sec("check")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("0600", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

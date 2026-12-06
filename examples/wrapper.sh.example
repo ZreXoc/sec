@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Example transparent CLI wrapper placed in ~/.local/bin/<tool> before the real binary in $PATH.
+set -euo pipefail
+
+TOOL_NAME="mycli"
+SEC_TARGET="llm"
+
+resolve_path() {
+  local target="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$target"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+self_real="$(resolve_path "$0")"
+self_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+real_bin=""
+
+IFS=: read -r -a path_dirs <<< "${PATH:-}"
+for dir in "${path_dirs[@]}"; do
+  [ -n "$dir" ] || dir="."
+  cand="$dir/$TOOL_NAME"
+  if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+    cand_real="$(resolve_path "$cand")"
+    if [ "$cand_real" != "$self_real" ]; then
+      real_bin="$cand"
+      break
+    fi
+  fi
+done
+
+if [ -z "$real_bin" ]; then
+  printf '%s: underlying binary not found in PATH\n' "$TOOL_NAME" >&2
+  exit 127
+fi
+
+sec_bin="$(command -v sec 2>/dev/null || true)"
+if [ -z "$sec_bin" ] && [ -x "$self_dir/sec" ]; then
+  sec_bin="$self_dir/sec"
+fi
+
+sec_file="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
+age_key_file="${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}"
+
+if [ -n "$sec_bin" ] && [ -r "$sec_file" ] && { [ -n "${SOPS_AGE_KEY:-}" ] || [ -r "$age_key_file" ]; }; then
+  exec "$sec_bin" exec "$SEC_TARGET" -- "$real_bin" "$@"
+fi
+
+exec "$real_bin" "$@"

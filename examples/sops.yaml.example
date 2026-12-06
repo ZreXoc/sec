@@ -1,0 +1,3 @@
+creation_rules:
+  - path_regex: \.sops\.(yaml|yml|env|json)$
+    age: age1replace_with_your_public_key

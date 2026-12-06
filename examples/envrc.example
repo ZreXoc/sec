@@ -1,0 +1,2 @@
+# Project-local secrets loaded automatically by direnv (`direnv allow`).
+eval "$(sec env llm)"
