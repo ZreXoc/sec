@@ -108,19 +108,6 @@ Add the shell hook to `~/.zshrc` or `~/.bashrc`:
 eval "$(sec hook zsh)"   # or: eval "$(sec hook bash)"
 ```
 
-To avoid spawning Python at shell startup (`<1 ms` cached load in zsh), cache the generated hook and refresh it when `sec` or `~/.zshrc` changes:
-
-```zsh
-if (( $+commands[sec] )); then
-  _sec_hook="${XDG_CACHE_HOME:-$HOME/.cache}/sec/hook.zsh"
-  if [[ ! -s "$_sec_hook" || "${commands[sec]:A}" -nt "$_sec_hook" || "$HOME/.zshrc" -nt "$_sec_hook" ]]; then
-    mkdir -p "${_sec_hook:h}" && sec hook zsh >| "${_sec_hook}.tmp" && mv -f "${_sec_hook}.tmp" "$_sec_hook"
-  fi
-  [[ -r "$_sec_hook" ]] && source "$_sec_hook"
-  unset _sec_hook
-fi
-```
-
 Then export and clear keys in the current shell:
 
 ```bash

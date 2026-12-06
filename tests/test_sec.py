@@ -34,6 +34,7 @@ class SecCliTests(unittest.TestCase):
         self.base_env.pop("DIRENV_IN_ENVRC", None)
         self.base_env["SEC_FILE"] = str(self.sec_file)
         self.base_env["SOPS_AGE_KEY_FILE"] = str(self.age_key_file)
+        self.base_env["XDG_CACHE_HOME"] = str(self.root / "cache")
 
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
@@ -744,6 +745,60 @@ class SecCliTests(unittest.TestCase):
             quoted_lines = quoted_part.splitlines()
             self.assertEqual(quoted_lines, ["grp_q", "DOUBLE_KEY", "SINGLE_KEY"])
             self.assertEqual(missing_part.strip(), "")
+
+    def test_hook_self_caching_and_invalidation(self) -> None:
+        sec_py_mtime = (REPO_ROOT / "sec.py").stat().st_mtime
+        cache_dir = self.root / "cache" / "sec"
+        cache_file = cache_dir / "hook-zsh.sh"
+
+        first = self.run_sec("hook", "zsh")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("_sec()", first.stdout)
+        self.assertTrue(cache_file.is_file())
+
+        # Cache hit serves stored script without invoking Python
+        cache_file.write_text("# cached-sentinel\n", encoding="utf-8")
+        os.utime(cache_file, (sec_py_mtime + 10, sec_py_mtime + 10))
+        hit = self.run_sec("hook", "zsh")
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        self.assertEqual(hit.stdout, "# cached-sentinel\n")
+
+        # Stale cache older than sec.py invalidates and regenerates
+        os.utime(cache_file, (sec_py_mtime - 10, sec_py_mtime - 10))
+        refreshed = self.run_sec("hook", "zsh")
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        self.assertIn("_sec()", refreshed.stdout)
+        self.assertNotIn("cached-sentinel", refreshed.stdout)
+
+        # Wrap specs get distinct cache files
+        wrap_foo = self.run_sec("hook", "zsh", "-w", "foo:svc_a")
+        wrap_bar = self.run_sec("hook", "zsh", "-w", "bar:svc_a")
+        self.assertEqual(wrap_foo.returncode, 0, wrap_foo.stderr)
+        self.assertEqual(wrap_bar.returncode, 0, wrap_bar.stderr)
+        self.assertIn("foo()", wrap_foo.stdout)
+        self.assertNotIn("bar()", wrap_foo.stdout)
+        self.assertIn("bar()", wrap_bar.stdout)
+        self.assertNotIn("foo()", wrap_bar.stdout)
+        wrap_caches = [p for p in cache_dir.glob("hook-*.sh") if p.name != "hook-zsh.sh"]
+        self.assertEqual(len(wrap_caches), 2)
+
+        # Invalid invocations are not cached and propagate error exit status
+        bad = self.run_sec("hook", "fish")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse((cache_dir / "hook-fish.sh").exists())
+
+        # Unwritable cache directory falls back cleanly without error output
+        ro_base = self.root / "ro_cache"
+        ro_sec = ro_base / "sec"
+        ro_sec.mkdir(parents=True)
+        os.chmod(ro_sec, 0o500)
+        try:
+            ro_res = self.run_sec("hook", "zsh", extra_env={"XDG_CACHE_HOME": str(ro_base)})
+            self.assertEqual(ro_res.returncode, 0, ro_res.stderr)
+            self.assertEqual(ro_res.stderr, "")
+            self.assertIn("_sec()", ro_res.stdout)
+        finally:
+            os.chmod(ro_sec, 0o700)
 
 
 if __name__ == "__main__":

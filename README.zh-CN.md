@@ -108,19 +108,6 @@ eval "$(sec hook zsh -w codex:llm)"
 eval "$(sec hook zsh)"   # 或 eval "$(sec hook bash)"
 ```
 
-如果希望 shell 启动时跳过拉起 Python（在 zsh 中将耗时降到 `<1 ms`），可以缓存生成的 hook 并在 `sec` 或 `~/.zshrc` 变更时自动刷新：
-
-```zsh
-if (( $+commands[sec] )); then
-  _sec_hook="${XDG_CACHE_HOME:-$HOME/.cache}/sec/hook.zsh"
-  if [[ ! -s "$_sec_hook" || "${commands[sec]:A}" -nt "$_sec_hook" || "$HOME/.zshrc" -nt "$_sec_hook" ]]; then
-    mkdir -p "${_sec_hook:h}" && sec hook zsh >| "${_sec_hook}.tmp" && mv -f "${_sec_hook}.tmp" "$_sec_hook"
-  fi
-  [[ -r "$_sec_hook" ]] && source "$_sec_hook"
-  unset _sec_hook
-fi
-```
-
 随后可直接在当前终端导入与清除：
 
 ```bash

@@ -1,7 +1,44 @@
-#!/usr/bin/env python3
-"""Minimal secrets manager wrapper around sops + age (stdlib only)."""
-
+#!/bin/sh
+""":"
+if [ "${1:-}" = "hook" ]; then
+  _sec_cache=1
+  for _sec_a in "$@"; do
+    case "$_sec_a" in
+      -h|--help) _sec_cache=0; break ;;
+    esac
+  done
+  if [ "$_sec_cache" -eq 1 ]; then
+    if [ "$#" -eq 2 ] && { [ "$2" = "zsh" ] || [ "$2" = "bash" ]; }; then
+      _sec_k="$2"
+    else
+      _sec_ck="$(printf '%s\037' "$@" | cksum)"
+      _sec_k="${_sec_ck%% *}-${_sec_ck##* }"
+    fi
+    _sec_dir="${XDG_CACHE_HOME:-$HOME/.cache}/sec"
+    _sec_cf="$_sec_dir/hook-${_sec_k}.sh"
+    if [ -s "$_sec_cf" ] && [ ! "$0" -nt "$_sec_cf" ]; then
+      exec cat "$_sec_cf"
+    fi
+    if mkdir -p "$_sec_dir" 2>/dev/null && [ -w "$_sec_dir" ]; then
+      _sec_tmp="$_sec_dir/.hook-${_sec_k}.$$"
+      if python3 "$0" "$@" > "$_sec_tmp"; then
+        mv -f "$_sec_tmp" "$_sec_cf" 2>/dev/null && exec cat "$_sec_cf"
+        cat "$_sec_tmp"
+        rm -f "$_sec_tmp"
+        exit 0
+      else
+        _sec_rc=$?
+        rm -f "$_sec_tmp"
+        exit "$_sec_rc"
+      fi
+    fi
+  fi
+fi
+exec python3 "$0" "$@"
+"""
 from __future__ import annotations
+
+# Minimal secrets manager wrapper around sops + age (stdlib only).
 
 import os
 import re
