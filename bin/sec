@@ -478,26 +478,41 @@ def cmd_unset(args: argparse.Namespace) -> int:
 
 def copy_to_clipboard(value: str) -> None:
     candidates: list[list[str]] = []
+
+    def add_candidate(cmd: list[str]) -> None:
+        if cmd not in candidates:
+            candidates.append(cmd)
+
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        candidates.append(["wl-copy"])
+        add_candidate(["wl-copy", "--sensitive"])
+        add_candidate(["wl-copy"])
     if sys.platform == "darwin" and shutil.which("pbcopy"):
-        candidates.append(["pbcopy"])
+        add_candidate(["pbcopy"])
     if shutil.which("xclip"):
-        candidates.append(["xclip", "-selection", "clipboard"])
+        add_candidate(["xclip", "-selection", "clipboard"])
     if shutil.which("xsel"):
-        candidates.append(["xsel", "--clipboard", "--input"])
-    if shutil.which("wl-copy") and ["wl-copy"] not in candidates:
-        candidates.append(["wl-copy"])
+        add_candidate(["xsel", "--clipboard", "--input"])
+    if shutil.which("wl-copy"):
+        add_candidate(["wl-copy", "--sensitive"])
+        add_candidate(["wl-copy"])
 
     if not candidates:
         die("no clipboard tool found (install wl-copy, xclip, xsel, or pbcopy)")
 
     last_err = ""
     for cmd in candidates:
-        proc = subprocess.run(cmd, input=value, text=True, capture_output=True)
+        # Clipboard daemons (wl-copy, xclip) fork and keep inherited FDs open;
+        # redirect stdout/stderr to DEVNULL so subprocess.run does not block on EOF.
+        proc = subprocess.run(
+            cmd,
+            input=value,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         if proc.returncode == 0:
             return
-        last_err = proc.stderr.strip() or f"{cmd[0]} exited with {proc.returncode}"
+        last_err = f"{cmd[0]} exited with {proc.returncode}"
     die(f"clipboard copy failed: {last_err}")
 
 
@@ -692,20 +707,147 @@ def cmd_exec(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_meta_keys(
+    spec: str,
+    meta: dict[str, list[tuple[str, str]]],
+) -> list[str]:
+    tokens = [tok.strip() for tok in spec.split(",")]
+    if not spec.strip() or any(not tok for tok in tokens):
+        die(f"invalid target specification: {spec!r}")
+
+    group_keys: dict[str, list[str]] = {
+        grp: [k for k, _ in items] for grp, items in meta.items()
+    }
+    flat_keys: set[str] = {k for keys in group_keys.values() for k in keys}
+
+    selected: list[str] = []
+    for tok in tokens:
+        if tok == "all":
+            for keys in group_keys.values():
+                selected.extend(keys)
+        elif "." in tok:
+            group, key = tok.split(".", 1)
+            if group not in group_keys or key not in group_keys[group]:
+                die(f"unknown secret target: {tok}")
+            selected.append(key)
+        elif tok in group_keys:
+            selected.extend(group_keys[tok])
+        elif tok in flat_keys:
+            selected.append(tok)
+        else:
+            die(f"unknown group or key: {tok}")
+
+    return list(dict.fromkeys(selected))
+
+
 def cmd_env(args: argparse.Namespace) -> int:
-    if os.environ.get("DIRENV_IN_ENVRC") != "1":
+    sec_file = get_sec_file()
+
+    if args.unset:
+        spec = ",".join(args.targets) if args.targets else "all"
+        meta = parse_yaml_meta(sec_file)
+        keys = resolve_meta_keys(spec, meta)
+        if keys:
+            print("unset " + " ".join(shlex.quote(k) for k in keys))
+        active = [k for k in keys if k in os.environ]
+        if active:
+            print(f"Cleared from shell: {', '.join(active)}", file=sys.stderr)
+        else:
+            print("No active sec variables were set.", file=sys.stderr)
+        return 0
+
+    if not args.export and os.environ.get("DIRENV_IN_ENVRC") != "1":
         print(
-            "sec env: only allowed inside direnv (.envrc); use 'sec run <group|KEY> -- <cmd...>' instead",
+            "sec env: only allowed inside direnv (.envrc), or with --export / --unset; "
+            "use 'sec run <group|KEY> -- <cmd...>' instead",
             file=sys.stderr,
         )
         return 2
 
-    sec_file = get_sec_file()
+    if not args.targets:
+        die("missing targets (expected: sec env [--export|--unset] <group|KEY,...>)")
+
+    spec = ",".join(args.targets)
     groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(args.targets, groups, flat)
+    selected = resolve_targets(spec, groups, flat)
 
     for key, val in selected.items():
         print(f"export {key}={shlex.quote(val)}")
+
+    if args.export:
+        if selected:
+            print(
+                f"Exported to shell: {', '.join(selected.keys())} (run 'sec clear' to unset)",
+                file=sys.stderr,
+            )
+        else:
+            print("No keys matched.", file=sys.stderr)
+    return 0
+
+
+def cmd_hook(_args: argparse.Namespace) -> int:
+    print(
+        """sec() {
+  local _sec_sub="${1:-}"
+  local _sec_out
+  case "$_sec_sub" in
+    use)
+      shift
+      _sec_out="$(command sec env --export "$@")" || return $?
+      eval "$_sec_out"
+      ;;
+    clear)
+      shift
+      _sec_out="$(command sec env --unset "$@")" || return $?
+      eval "$_sec_out"
+      ;;
+    *)
+      command sec "$@"
+      ;;
+  esac
+}"""
+    )
+    return 0
+
+
+def cmd_use(_args: argparse.Namespace) -> int:
+    print(
+        "sec use: shell hook is not active; add 'eval \"$(sec hook zsh)\"' (or bash) to your shell rc, "
+        "or run: eval \"$(sec env --export <targets>)\"",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def cmd_clear(_args: argparse.Namespace) -> int:
+    print(
+        "sec clear: shell hook is not active; add 'eval \"$(sec hook zsh)\"' (or bash) to your shell rc, "
+        "or run: eval \"$(sec env --unset all)\"",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    spec = ",".join(args.targets)
+    sec_file = get_sec_file()
+    groups, flat = decrypt_all(sec_file)
+    selected = resolve_targets(spec, groups, flat)
+
+    child_env = build_scoped_env(flat, selected)
+    child_env["SEC_SHELL"] = spec
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    keys_label = ", ".join(selected.keys()) if selected else "(none)"
+    print(
+        f"Entering subshell with: {keys_label} (type 'exit' or Ctrl-D to clear)",
+        file=sys.stderr,
+    )
+    try:
+        os.execvpe(shell, [shell], child_env)
+    except FileNotFoundError:
+        die(f"shell not found: {shell}", code=127)
+    except PermissionError:
+        die(f"permission denied: {shell}", code=126)
     return 0
 
 
@@ -817,9 +959,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
     p_exec.set_defaults(func=cmd_exec)
 
-    p_env = sub.add_parser("env", help="Emit shell exports (direnv .envrc only)")
-    p_env.add_argument("targets", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_env = sub.add_parser("env", help="Emit shell exports (direnv .envrc, or --export / --unset)")
+    env_mode = p_env.add_mutually_exclusive_group()
+    env_mode.add_argument("--export", action="store_true", help="Emit export statements for eval into current shell")
+    env_mode.add_argument("--unset", action="store_true", help="Emit unset statements for eval into current shell")
+    p_env.add_argument("targets", nargs="*", help="Comma-separated groups, keys, group.KEY, or 'all'")
     p_env.set_defaults(func=cmd_env)
+
+    p_hook = sub.add_parser("hook", help="Print shell wrapper enabling 'sec use' and 'sec clear'")
+    p_hook.add_argument("shell", choices=["zsh", "bash"], help="Target shell")
+    p_hook.set_defaults(func=cmd_hook)
+
+    p_use = sub.add_parser("use", help="Export targets into current shell (requires 'eval \"$(sec hook <shell>)\"')")
+    p_use.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
+    p_use.set_defaults(func=cmd_use)
+
+    p_clear = sub.add_parser("clear", help="Unset exported targets from current shell (requires shell hook)")
+    p_clear.add_argument("targets", nargs="*", help="Optional groups/keys to unset (default: all)")
+    p_clear.set_defaults(func=cmd_clear)
+
+    p_shell = sub.add_parser("shell", help="Spawn a temporary subshell with selected secrets injected")
+    p_shell.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
+    p_shell.set_defaults(func=cmd_shell)
 
     p_check = sub.add_parser("check", help="Validate key permissions, encryption, and metadata consistency")
     p_check.set_defaults(func=cmd_check)

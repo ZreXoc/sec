@@ -17,7 +17,7 @@ Use `sec` to inspect available secret names, inject only the required credential
 
 - Store secrets only in `~/.config/secrets/env.sops.yaml` (via `sec`), never in `~/.zshenv`, `~/.bashrc`, `.env` files committed to Git, or agent prompts.
 - Never read or print `~/.config/sops/age/keys.txt` or plaintext values from `env.sops.yaml`.
-- Never run `sops --decrypt`, `sec get --print`, or `DIRENV_IN_ENVRC=1 sec env` unless the user explicitly asks to view a secret.
+- Never run `sops --decrypt`, `sec get --print`, `sec env --export`, or `DIRENV_IN_ENVRC=1 sec env` unless the user explicitly asks to view a secret.
 
 ## Agent Workflow
 
@@ -62,5 +62,6 @@ Use `sec` to inspect available secret names, inject only the required credential
 - **Remove a key**: `sec unset <group> <KEY>`
 - **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
 - **Copy one value to clipboard**: `sec get -c <KEY>`
+- **Temporary shell export**: add `eval "$(sec hook zsh)"` (or `bash`) to shell rc, then run `sec use <targets>` / `sec clear [targets]`; or run `sec shell <targets>` for a disposable subshell
 - **Directory-scoped `direnv`**: put `eval "$(sec env <group|KEY>)"` inside `.envrc`, then run `direnv allow`
 - **CLI shims**: place a thin wrapper in `~/.local/bin/<tool>` calling `exec sec exec <group> -- "$real_bin" "$@"` so changes take effect immediately without restarting shells

@@ -60,7 +60,11 @@ sec check
 | `sec get -c <KEY \| group.KEY>` | Copy a secret to the clipboard (`--print` for TTY stdout) |
 | `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
 | `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys (for TUI/wrappers) |
-| `sec env <targets>` | Emit `export` lines inside `direnv` (`DIRENV_IN_ENVRC=1`) |
+| `sec env [--export \| --unset] [targets]` | Emit `export` (inside `direnv`, or `--export`) / `unset` (`--unset`) lines |
+| `sec hook <zsh \| bash>` | Print shell wrapper enabling `sec use` and `sec clear` |
+| `sec use <targets>` | Export selected targets into current shell (with shell hook) |
+| `sec clear [targets]` | Unset exported targets from current shell (with shell hook) |
+| `sec shell <targets>` | Spawn a subshell with selected keys injected (`SEC_SHELL` set) |
 | `sec check` | Verify `0600` permissions, decryption, and metadata consistency |
 
 `<targets>` accepts comma-separated entries: `<group>`, `<KEY>`, `<group>.<KEY>`, or `all`.
@@ -79,6 +83,30 @@ Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variab
 ### Transparent CLI Shims
 
 Place a wrapper script (see [`examples/wrapper.sh.example`](examples/wrapper.sh.example)) in `~/.local/bin/<tool>` ahead of the real binary in `$PATH`. Each invocation dynamically resolves its scoped keys via `sec exec` without exporting secrets globally.
+
+### Temporary Shell Export
+
+Add the shell hook to `~/.zshrc` or `~/.bashrc` once:
+
+```bash
+eval "$(sec hook zsh)"   # or: eval "$(sec hook bash)"
+```
+
+Then export and clear keys directly in your current shell:
+
+```bash
+sec use ops          # exports `ops` keys into current shell
+sec clear            # unsets all sec-managed keys from current shell
+```
+
+Without the hook, use explicit `eval` or a disposable subshell:
+
+```bash
+eval "$(sec env --export ops)"
+eval "$(sec env --unset ops)"
+
+sec shell ops        # exit or Ctrl-D discards injected vars
+```
 
 ### Project-Scoped `direnv`
 

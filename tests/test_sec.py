@@ -6,6 +6,8 @@ import base64
 import json
 import os
 import pathlib
+import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -39,6 +41,7 @@ class SecCliTests(unittest.TestCase):
         *args: str,
         stdin_text: str | None = None,
         extra_env: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = self.base_env.copy()
         if extra_env:
@@ -49,6 +52,7 @@ class SecCliTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
 
     def init_store(self) -> None:
@@ -238,6 +242,139 @@ class SecCliTests(unittest.TestCase):
         res = self.run_sec("check")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("0600", res.stderr)
+
+    def test_get_clip_does_not_hang_on_forked_daemon(self) -> None:
+        self.init_store()
+        secret = "clip-secret-value-xyz789"
+        self.assertEqual(self.run_sec("set", "llm", "CLIP_KEY", stdin_text=secret + "\n").returncode, 0)
+
+        mock_bin = self.root / "mock-bin"
+        mock_bin.mkdir()
+        args_file = self.root / "wl-args.txt"
+        val_file = self.root / "wl-val.txt"
+        pid_file = self.root / "wl-pid.txt"
+
+        wl_copy = mock_bin / "wl-copy"
+        wl_copy.write_text(
+            "#!/usr/bin/env sh\n"
+            f'printf "%s\\n" "$*" > "{args_file}"\n'
+            f'cat > "{val_file}"\n'
+            "sleep 30 &\n"
+            f'echo $! > "{pid_file}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(wl_copy, 0o755)
+
+        try:
+            res = self.run_sec(
+                "get",
+                "-c",
+                "CLIP_KEY",
+                extra_env={
+                    "WAYLAND_DISPLAY": "test-wayland",
+                    "PATH": f"{mock_bin}{os.pathsep}{self.base_env.get('PATH', '')}",
+                },
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout, "")
+            self.assertNotIn(secret, res.stderr)
+            self.assertIn("Copied CLIP_KEY to clipboard.", res.stderr)
+            self.assertEqual(val_file.read_text(encoding="utf-8"), secret)
+            self.assertIn("--sensitive", args_file.read_text(encoding="utf-8"))
+        finally:
+            if pid_file.exists():
+                try:
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(pid, signal.SIGTERM)
+                except (ValueError, ProcessLookupError, PermissionError):
+                    pass
+
+    def test_env_export_unset_and_shell_hook(self) -> None:
+        self.init_store()
+        tok_a = "hook-secret-alpha-123"
+        tok_b = "hook-secret-beta-456"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=tok_a + "\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text=tok_b + "\n").returncode, 0)
+
+        # Bare `sec env` remains blocked outside direnv; `sec use`/`sec clear` stubs exit 2
+        self.assertEqual(self.run_sec("env", "svc_a").returncode, 2)
+        self.assertEqual(self.run_sec("use", "svc_a").returncode, 2)
+        self.assertEqual(self.run_sec("clear").returncode, 2)
+
+        # `sec env --export` prints exports to stdout and key names only to stderr
+        r_exp = self.run_sec("env", "--export", "svc_a")
+        self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+        self.assertEqual(r_exp.stdout.strip(), f"export TOKEN_A={tok_a}")
+        self.assertIn("Exported to shell: TOKEN_A", r_exp.stderr)
+        self.assertNotIn(tok_a, r_exp.stderr)
+
+        # `sec env --unset` works without decryption
+        r_unset = self.run_sec(
+            "env",
+            "--unset",
+            "all",
+            extra_env={
+                "SOPS_AGE_KEY_FILE": str(self.root / "nonexistent-keys.txt"),
+                "TOKEN_A": tok_a,
+            },
+        )
+        self.assertEqual(r_unset.returncode, 0, r_unset.stderr)
+        self.assertIn("unset EXAMPLE_KEY TOKEN_A TOKEN_B", r_unset.stdout)
+        self.assertIn("Cleared from shell: TOKEN_A", r_unset.stderr)
+        self.assertNotIn(tok_a, r_unset.stdout)
+        self.assertNotIn(tok_a, r_unset.stderr)
+
+        # Verify real shell hook round-trip in zsh (and bash if installed)
+        env = self.base_env.copy()
+        env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{env.get('PATH', '')}"
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            script = (
+                f'eval "$(command sec hook {shell_name})"\n'
+                'sec use svc_a\n'
+                f'test "${{TOKEN_A:-}}" = "{tok_a}"\n'
+                'test -z "${TOKEN_B:-}"\n'
+                'sec clear\n'
+                'test -z "${TOKEN_A:-}"\n'
+                'echo HOOK_OK\n'
+            )
+            proc = subprocess.run(
+                [shell_path, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "HOOK_OK")
+            self.assertNotIn(tok_a, proc.stderr)
+
+    def test_shell_spawns_scoped_subshell(self) -> None:
+        self.init_store()
+        tok_a = "subshell-secret-alpha-111"
+        tok_b = "subshell-secret-beta-222"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=tok_a + "\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text=tok_b + "\n").returncode, 0)
+
+        res = self.run_sec(
+            "shell",
+            "svc_a",
+            stdin_text=(
+                f'test "$TOKEN_A" = "{tok_a}" && '
+                'test -z "${TOKEN_B:-}" && '
+                'test "$SEC_SHELL" = "svc_a" && '
+                'echo SUBSHELL_OK\n'
+            ),
+            extra_env={"SHELL": "/bin/sh", "TOKEN_B": tok_b},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "SUBSHELL_OK")
+        self.assertIn("Entering subshell with: TOKEN_A", res.stderr)
+        self.assertNotIn(tok_a, res.stderr)
+        self.assertNotIn(tok_b, res.stderr)
 
 
 if __name__ == "__main__":
