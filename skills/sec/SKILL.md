@@ -6,7 +6,7 @@ description: >
   needs API keys, tokens, or secrets; invokes a CLI or script requiring
   credentials; asks what secrets or env vars are configured; or sets up,
   rotates, exports via `direnv`, or troubleshoots `sec` / `sops` / `age`
-  secret management (包括管理 API key、环境变量、密钥注入与轮换).
+  secret management.
 ---
 
 # `sec` Secret Management

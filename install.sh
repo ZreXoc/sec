@@ -117,7 +117,9 @@ if [ "$INSTALL_SKILL" -eq 1 ]; then
 fi
 
 if ! command -v sops >/dev/null 2>&1; then
-  echo "Warning: 'sops' is not in PATH. Install sops (and age or chezmoi) before running sec." >&2
+  echo "Warning: 'sops' is not in PATH. Install 'sops' and 'age' before running sec." >&2
+elif ! command -v age-keygen >/dev/null 2>&1; then
+  echo "Warning: 'age-keygen' is not in PATH. Install 'age' to generate new keypairs with 'sec init'." >&2
 fi
 
 case ":${PATH:-}:" in

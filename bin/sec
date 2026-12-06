@@ -58,21 +58,21 @@ def die(msg: str, code: int = 1) -> None:
 
 
 def extract_age_public_key(age_key_file: pathlib.Path) -> str:
-    for cmd in (
-        ["age-keygen", "-y", str(age_key_file)],
-        ["chezmoi", "age-keygen", "-y", str(age_key_file)],
-    ):
-        if shutil.which(cmd[0]):
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            pub = proc.stdout.strip()
-            if proc.returncode == 0 and pub.startswith("age1"):
-                return pub
+    if shutil.which("age-keygen"):
+        proc = subprocess.run(
+            ["age-keygen", "-y", str(age_key_file)],
+            capture_output=True,
+            text=True,
+        )
+        pub = proc.stdout.strip()
+        if proc.returncode == 0 and pub.startswith("age1"):
+            return pub
 
     m = AGE_PUB_RE.search(age_key_file.read_text(encoding="utf-8"))
     if m:
         return m.group(1)
 
-    die(f"could not derive age public key from {age_key_file} (install 'age' or 'chezmoi')")
+    die(f"could not derive age public key from {age_key_file} (install 'age')")
     return ""
 
 
@@ -80,24 +80,20 @@ def generate_age_keypair(age_key_file: pathlib.Path) -> None:
     age_key_file.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(age_key_file.parent, 0o700)
 
-    if shutil.which("age-keygen"):
-        base_cmd = ["age-keygen", "-o"]
-    elif shutil.which("chezmoi"):
-        base_cmd = ["chezmoi", "age-keygen", "-o"]
-    else:
-        die("neither 'age-keygen' nor 'chezmoi' found in PATH; install 'age' first")
+    if not shutil.which("age-keygen"):
+        die("'age-keygen' not found in PATH; install 'age' first")
         return
 
     with tempfile.TemporaryDirectory(dir=age_key_file.parent) as tmpdir:
         os.chmod(tmpdir, 0o700)
         tmp_key = pathlib.Path(tmpdir) / "keys.txt"
         proc = subprocess.run(
-            [*base_cmd, str(tmp_key)],
+            ["age-keygen", "-o", str(tmp_key)],
             capture_output=True,
             text=True,
         )
         if proc.returncode != 0:
-            err = proc.stderr.strip() or f"{base_cmd[0]} exited with {proc.returncode}"
+            err = proc.stderr.strip() or f"age-keygen exited with {proc.returncode}"
             die(f"failed to generate age keypair: {err}")
         os.chmod(tmp_key, 0o600)
         os.replace(tmp_key, age_key_file)

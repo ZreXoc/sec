@@ -14,7 +14,7 @@ A minimal, zero-dependency Python wrapper around [`sops`](https://github.com/get
 
 - Python 3.8+
 - `sops`
-- `age` (`age-keygen`) or `chezmoi` (`chezmoi age-keygen`) for keypair generation
+- `age` (`age-keygen`) for keypair generation
 - Optional clipboard helper for `sec get -c`: `wl-copy`, `pbcopy`, `xclip`, or `xsel`
 - Optional `direnv` for directory-scoped `.envrc` loading
 
@@ -90,7 +90,7 @@ eval "$(sec env llm)"
 
 ### Multi-Machine Sync
 
-Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` with `chezmoi` or a private dotfiles repository. Keep `~/.config/sops/age/keys.txt` excluded (`.chezmoiignore` / `.gitignore`) and back it up in a password manager.
+Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` with your dotfiles repository. Keep `~/.config/sops/age/keys.txt` excluded (`.gitignore`, etc.) and back it up in a password manager.
 
 ## Environment Variables
 
