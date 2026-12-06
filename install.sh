@@ -93,7 +93,7 @@ fi
 if [ "$MODE" = "symlink" ]; then
   ln -s "$REPO_DIR/bin/sec" "$TARGET_BIN"
 else
-  cp "$REPO_DIR/bin/sec" "$TARGET_BIN"
+  cp -L "$REPO_DIR/bin/sec" "$TARGET_BIN"
   chmod 755 "$TARGET_BIN"
 fi
 echo "Installed binary ($MODE): $TARGET_BIN -> $REPO_DIR/bin/sec"

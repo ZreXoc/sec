@@ -58,10 +58,11 @@ Use `sec` to inspect available secret names, inject only the required credential
 ## Human Management Reference
 
 - **First-time setup**: `sec init` (creates `age` keypair, `.sops.yaml`, and starter encrypted file)
+- **Bulk import**: `sec import <group> <file> [--dry-run] [--keys K1,K2] [--overwrite]`
 - **Set or rotate one key**: `sec set <group> <KEY>` (prompts without echo, or reads from `stdin`)
 - **Remove a key**: `sec unset <group> <KEY>`
 - **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
-- **Copy one value to clipboard**: `sec get -c <KEY>`
+- **Copy one value to clipboard**: `sec get -c [--ttl N] <KEY>` (clears after `N` seconds if unchanged)
+- **Manage CLI wrapper shims**: `sec shim add <tool> <targets>`, `sec shim ls`, `sec shim rm <tool>`
 - **Temporary shell export**: add `eval "$(sec hook zsh)"` (or `bash`) to shell rc, then run `sec use <targets>` / `sec clear [targets]`; or run `sec shell <targets>` for a disposable subshell
 - **Directory-scoped `direnv`**: put `eval "$(sec env <group|KEY>)"` inside `.envrc`, then run `direnv allow`
-- **CLI shims**: place a thin wrapper in `~/.local/bin/<tool>` calling `exec sec exec <group> -- "$real_bin" "$@"` so changes take effect immediately without restarting shells

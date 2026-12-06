@@ -1,24 +1,38 @@
 # sec
 
-A minimal, zero-dependency Python wrapper around [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age) for scoped secret injection, automatic output redaction, and AI agent workflows.
+[中文](README.zh-CN.md)
 
-## Features
+Encrypted environment variable and secret manager built on [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age), with scoped injection, output redaction, and an agent skill.
 
-- **Encrypted at rest, grouped in YAML**: Secrets live in `~/.config/secrets/env.sops.yaml` encrypted with `age`.
-- **Safe discovery (`sec ls`)**: Lists groups, variable names, and comments without printing secret values.
-- **Scoped injection + redaction (`sec run`)**: Injects only selected groups/keys, strips unrelated managed secrets from the child environment, and redacts raw, URL-encoded, and Base64 forms from `stdout`/`stderr` across chunk boundaries.
-- **Immediate rotation**: Updating a secret takes effect on the next command or agent launch with no shell restart.
-- **Zero Python dependencies**: Pure Python 3 standard library (`install.sh` symlinks a single executable and an Agent `SKILL.md`).
+## Why sec
+
+| Capability | `sec` | Raw `sops` | `direnv` | Password manager CLI |
+| --- | --- | --- | --- | --- |
+| Offline `age` encryption | Yes | Yes | No | Varies |
+| Group / single-key scoping | Yes | Whole file only | Per directory | Manual mapping |
+| Unrelated secret scrubbing | Yes | No | No | No |
+| Output stream redaction | Yes (`stdout`/`stderr`) | No | No | `op run` only |
+| Safe key listing (`ls`) | Keys + comments only | All values decrypted | N/A | Requires unlock |
+| Zero external dependencies | Python 3 stdlib | Single binary | Single binary | Account / daemon |
+
+## Security Model
+
+- Secrets are stored encrypted in `~/.config/secrets/env.sops.yaml` using `sops` and an `age` keypair at `~/.config/sops/age/keys.txt` (`0600`).
+- `sec run` and `sec exec` decrypt into memory, strip all unselected managed keys from the child environment, and inject only requested variables.
+- `sec run` scans `stdout` and `stderr` across chunk boundaries to mask raw, URL-encoded, and Base64 forms of injected secrets as `[REDACTED:<KEY>]`.
+- This prevents accidental leakage into shell profiles, agent context, and logs under the same OS user; full isolation from untrusted code requires a separate OS account or sandbox.
 
 ## Requirements
 
 - Python 3.8+
 - `sops`
-- `age` (`age-keygen`) for keypair generation
-- Optional clipboard helper for `sec get -c`: `wl-copy`, `pbcopy`, `xclip`, or `xsel`
-- Optional `direnv` for directory-scoped `.envrc` loading
+- `age` (`age-keygen`)
+- Optional clipboard tool for `sec get -c`: `wl-copy` (and `wl-paste` for `--ttl`), `pbcopy`, `xclip`, or `xsel`
+- Optional `direnv` for project `.envrc` integration
 
 ## Install
+
+### Git + symlink (recommended for local hacking)
 
 ```bash
 git clone https://github.com/ZreXoc/sec.git
@@ -26,7 +40,24 @@ cd sec
 ./install.sh
 ```
 
-Options: `./install.sh --copy`, `--bin-dir DIR`, `--skill-dir DIR`, `--no-skill`, `--uninstall`.
+Options: `--copy`, `--bin-dir DIR`, `--skill-dir DIR`, `--no-skill`, `--uninstall`.
+
+### Package install
+
+```bash
+uv tool install git+https://github.com/ZreXoc/sec
+# or
+pipx install git+https://github.com/ZreXoc/sec
+```
+
+### Agent Skill
+
+`./install.sh` symlinks `skills/sec` to `~/.agents/skills/sec`. Link it into other agent directories if needed:
+
+```bash
+ln -sfn ~/.agents/skills/sec ~/.claude/skills/sec
+ln -sfn ~/.agents/skills/sec ~/.codex/skills/sec
+```
 
 ## Quick Start
 
@@ -34,8 +65,9 @@ Options: `./install.sh --copy`, `--bin-dir DIR`, `--skill-dir DIR`, `--no-skill`
 # 1. Generate ~/.config/sops/age/keys.txt, .sops.yaml, and starter env.sops.yaml
 sec init
 
-# 2. Add or rotate keys (interactive hidden prompt or stdin)
-sec set llm OPENAI_API_KEY
+# 2. Import an existing .env / shell file or set keys individually
+sec import llm .env --dry-run
+sec import llm .env
 sec set github GH_TOKEN
 
 # 3. Inspect configured groups and keys
@@ -56,20 +88,22 @@ sec check
 | `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
 | `sec set <group> <KEY>` | Add or rotate a key (hidden prompt or stdin) |
 | `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
+| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
 | `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |
-| `sec get -c <KEY \| group.KEY>` | Copy a secret to the clipboard (`--print` for TTY stdout) |
+| `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
 | `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
-| `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys (for TUI/wrappers) |
+| `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
+| `sec shim <add \| ls \| rm> ...` | Generate and manage transparent CLI wrappers in `~/.local/bin` |
 | `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
-| `sec hook <zsh \| bash>` | Print shell wrapper enabling `sec use` and `sec clear` |
-| `sec use <targets>` | Export selected targets into current shell (with shell hook) |
-| `sec clear [targets]` | Unset exported targets from current shell (with shell hook) |
+| `sec hook <zsh \| bash>` | Print shell wrapper (`sec use`/`sec clear`) and tab completions |
+| `sec use <targets>` | Export targets into current shell (requires `sec hook`) |
+| `sec clear [targets]` | Unset targets from current shell (requires `sec hook`) |
 | `sec shell <targets>` | Spawn a subshell with selected keys injected (`SEC_SHELL` set) |
 | `sec check` | Verify `0600` permissions, decryption, and metadata consistency |
 
 `<targets>` accepts comma-separated entries: `<group>`, `<KEY>`, `<group>.<KEY>`, or `all`.
 
-## Usage Patterns
+## Usage
 
 ### AI Agents & Scripts
 
@@ -80,37 +114,40 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variable expansion happens in the child process after `sec run` injects the secret.
 
-### Transparent CLI Shims
+### CLI Shims
 
-Place a wrapper script (see [`examples/wrapper.sh.example`](examples/wrapper.sh.example)) in `~/.local/bin/<tool>` ahead of the real binary in `$PATH`. Each invocation dynamically resolves its scoped keys via `sec exec` without exporting secrets globally.
+Create transparent wrappers in `~/.local/bin` (placed ahead of system binaries in `$PATH`) so tools receive their scoped keys at launch without global exports or shell restarts:
+
+```bash
+sec shim add codex llm
+sec shim ls
+sec shim rm codex
+```
 
 ### Temporary Shell Export
 
-Add the shell hook to `~/.zshrc` or `~/.bashrc` once:
+Add the shell hook to `~/.zshrc` or `~/.bashrc`:
 
 ```bash
 eval "$(sec hook zsh)"   # or: eval "$(sec hook bash)"
 ```
 
-Then export and clear keys directly in your current shell:
+Then export and clear keys in the current shell:
 
 ```bash
-sec use ops          # exports `ops` keys into current shell
-sec clear            # unsets all sec-managed keys from current shell
+sec use ops
+sec clear
 ```
 
-Without the hook, use explicit `eval` or a disposable subshell:
+Or spawn a disposable subshell:
 
 ```bash
-eval "$(sec env --export ops)"
-eval "$(sec env --unset ops)"
-
-sec shell ops        # exit or Ctrl-D discards injected vars
+sec shell ops
 ```
 
 ### Project-Scoped `direnv`
 
-Add [`examples/envrc.example`](examples/envrc.example) as `.envrc` in a project directory and run `direnv allow`:
+Put [`examples/envrc.example`](examples/envrc.example) in a project `.envrc` and run `direnv allow`:
 
 ```bash
 eval "$(sec env llm)"
@@ -118,7 +155,7 @@ eval "$(sec env llm)"
 
 ### Multi-Machine Sync
 
-Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` with your dotfiles repository. Keep `~/.config/sops/age/keys.txt` excluded (`.gitignore`, etc.) and back it up in a password manager.
+Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via your dotfiles repository. Exclude `~/.config/sops/age/keys.txt` from Git and back it up in a password manager.
 
 ## Environment Variables
 
@@ -127,10 +164,7 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` with y
 | `SEC_FILE` | `~/.config/secrets/env.sops.yaml` | Path to encrypted YAML store |
 | `SOPS_AGE_KEY_FILE` | `~/.config/sops/age/keys.txt` | Path to `age` private key file |
 | `SOPS_AGE_KEY` | — | Inline `age` identity passed through to `sops` |
-
-## Agent Skill
-
-`./install.sh` installs [`skills/sec/SKILL.md`](skills/sec/SKILL.md) to `~/.agents/skills/sec`.
+| `XDG_BIN_HOME` | `~/.local/bin` | Default directory for `install.sh` and `sec shim` |
 
 ## License
 

@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.parse
 
@@ -375,6 +376,227 @@ class SecCliTests(unittest.TestCase):
         self.assertIn("Entering subshell with: TOKEN_A", res.stderr)
         self.assertNotIn(tok_a, res.stderr)
         self.assertNotIn(tok_b, res.stderr)
+
+    def test_shim_add_ls_rm_and_execution(self) -> None:
+        self.init_store()
+        tok_a = "shim-secret-alpha-111"
+        tok_b = "shim-secret-beta-222"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=tok_a + "\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text=tok_b + "\n").returncode, 0)
+
+        real_dir = self.root / "real-bin"
+        shim_dir = self.root / "shim-bin"
+        real_dir.mkdir()
+        shim_dir.mkdir()
+
+        real_tool = real_dir / "mytool"
+        real_tool.write_text(
+            "#!/usr/bin/env sh\n"
+            'printf "A=%s B=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}"\n',
+            encoding="utf-8",
+        )
+        os.chmod(real_tool, 0o755)
+
+        unmanaged = shim_dir / "other"
+        unmanaged.write_text("#!/usr/bin/env sh\necho unmanaged\n", encoding="utf-8")
+        os.chmod(unmanaged, 0o755)
+
+        add_res = self.run_sec("shim", "add", "mytool", "svc_a", "--bin-dir", str(shim_dir))
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        self.assertIn("Installed shim:", add_res.stdout)
+
+        ls_res = self.run_sec("shim", "ls", "--bin-dir", str(shim_dir))
+        self.assertEqual(ls_res.returncode, 0, ls_res.stderr)
+        self.assertIn("mytool", ls_res.stdout)
+        self.assertIn("svc_a", ls_res.stdout)
+
+        shim_env = self.base_env.copy()
+        shim_env["TOKEN_B"] = tok_b
+        shim_env["PATH"] = os.pathsep.join(
+            [str(shim_dir), str(SEC_BIN.parent), str(real_dir), shim_env.get("PATH", "")]
+        )
+        run_tool = subprocess.run(
+            [str(shim_dir / "mytool")],
+            env=shim_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run_tool.returncode, 0, run_tool.stderr)
+        self.assertEqual(run_tool.stdout.strip(), f"A={tok_a} B=")
+
+        # Refuse to overwrite or remove unmanaged files without --force
+        self.assertNotEqual(
+            self.run_sec("shim", "add", "other", "svc_a", "--bin-dir", str(shim_dir)).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.run_sec("shim", "rm", "other", "--bin-dir", str(shim_dir)).returncode,
+            0,
+        )
+        self.assertTrue(unmanaged.exists())
+
+        rm_res = self.run_sec("shim", "rm", "mytool", "--bin-dir", str(shim_dir))
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        self.assertFalse((shim_dir / "mytool").exists())
+        ls_empty = self.run_sec("shim", "ls", "--bin-dir", str(shim_dir))
+        self.assertIn("No shims found", ls_empty.stdout)
+
+    def test_import_from_dotenv_filters_dry_run_and_overwrite(self) -> None:
+        self.init_store()
+        self.assertEqual(self.run_sec("set", "other", "EXIST_OTHER", stdin_text="existing-other-val\n").returncode, 0)
+
+        env_file = self.root / "source.env"
+        env_file.write_text(
+            "# comment line\n"
+            'export KEY_ONE="val\\"one"\n'
+            "KEY_TWO='literal$keep'\n"
+            "KEY_DOLLAR=prefix$suffix\n"
+            "EXIST_OTHER=conflict-val\n"
+            "SKIP_ME=unused-val\n",
+            encoding="utf-8",
+        )
+
+        dry = self.run_sec(
+            "import",
+            "imported",
+            str(env_file),
+            "--keys",
+            "KEY_ONE,KEY_TWO,KEY_DOLLAR,EXIST_OTHER",
+            "--dry-run",
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("would import 3 key(s)", dry.stdout)
+        self.assertIn("KEY_DOLLAR contains '$'", dry.stderr)
+        self.assertIn("Skipping EXIST_OTHER", dry.stderr)
+        self.assertNotIn("prefix$suffix", dry.stderr)
+        self.assertNotIn("imported", self.run_sec("ls").stdout)
+
+        imp = self.run_sec(
+            "import",
+            "imported",
+            str(env_file),
+            "--keys",
+            "KEY_ONE,KEY_TWO,KEY_DOLLAR,EXIST_OTHER",
+        )
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+        self.assertIn("Imported 3 key(s) into 'imported'", imp.stdout)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        verify_py = (
+            "import os\n"
+            "assert os.environ['KEY_ONE'] == 'val\"one'\n"
+            "assert os.environ['KEY_TWO'] == 'literal$keep'\n"
+            "assert os.environ['KEY_DOLLAR'] == 'prefix$suffix'\n"
+            "assert 'SKIP_ME' not in os.environ\n"
+            "print('IMPORT_VERIFIED')\n"
+        )
+        vr = self.run_sec("run", "imported", "--", "python3", "-c", verify_py)
+        self.assertEqual(vr.returncode, 0, vr.stderr)
+        self.assertEqual(vr.stdout.strip(), "IMPORT_VERIFIED")
+
+        env_file.write_text('KEY_ONE="updated-one"\n', encoding="utf-8")
+        no_ow = self.run_sec("import", "imported", str(env_file))
+        self.assertEqual(no_ow.returncode, 0, no_ow.stderr)
+        self.assertIn("Imported 0 key(s)", no_ow.stdout)
+        self.assertIn("skipped 1 existing", no_ow.stdout)
+
+        ow = self.run_sec("import", "imported", str(env_file), "--overwrite")
+        self.assertEqual(ow.returncode, 0, ow.stderr)
+        self.assertIn("Imported 1 key(s)", ow.stdout)
+        vr2 = self.run_sec(
+            "run",
+            "imported.KEY_ONE",
+            "--",
+            "python3",
+            "-c",
+            "import os; assert os.environ['KEY_ONE'] == 'updated-one'; print('OVERWRITE_OK')",
+        )
+        self.assertEqual(vr2.returncode, 0, vr2.stderr)
+        self.assertEqual(vr2.stdout.strip(), "OVERWRITE_OK")
+
+    def test_get_clip_ttl_clears_only_matching_clipboard(self) -> None:
+        self.init_store()
+        secret = "ttl-secret-value-xyz123"
+        self.assertEqual(self.run_sec("set", "llm", "TTL_KEY", stdin_text=secret + "\n").returncode, 0)
+
+        mock_bin = self.root / "mock-clip"
+        mock_bin.mkdir()
+        clip_file = self.root / "clipboard.txt"
+
+        (mock_bin / "wl-copy").write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"clip = pathlib.Path({str(clip_file)!r})\n"
+            "if '--clear' in sys.argv[1:]:\n"
+            "    clip.unlink(missing_ok=True)\n"
+            "    sys.exit(0)\n"
+            "clip.write_bytes(sys.stdin.buffer.read())\n",
+            encoding="utf-8",
+        )
+        (mock_bin / "wl-paste").write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"clip = pathlib.Path({str(clip_file)!r})\n"
+            "if not clip.exists():\n"
+            "    sys.exit(1)\n"
+            "sys.stdout.buffer.write(clip.read_bytes())\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_bin / "wl-copy", 0o755)
+        os.chmod(mock_bin / "wl-paste", 0o755)
+
+        clip_env = {
+            "WAYLAND_DISPLAY": "test-wayland",
+            "PATH": f"{mock_bin}{os.pathsep}{self.base_env.get('PATH', '')}",
+        }
+
+        # Case 1: unchanged clipboard gets cleared after TTL
+        r1 = self.run_sec("get", "-c", "--ttl", "1", "TTL_KEY", extra_env=clip_env)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("clears in 1s", r1.stderr)
+        self.assertTrue(clip_file.exists())
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), secret)
+
+        deadline = time.monotonic() + 4.0
+        while clip_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(clip_file.exists(), "clipboard should be cleared after TTL")
+
+        # Case 2: overwritten clipboard must NOT be cleared
+        r2 = self.run_sec("get", "-c", "--ttl", "1", "TTL_KEY", extra_env=clip_env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        clip_file.write_text("user-copied-something-else", encoding="utf-8")
+        time.sleep(1.5)
+        self.assertTrue(clip_file.exists())
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), "user-copied-something-else")
+
+    def test_hook_completions_load_cleanly_with_nounset(self) -> None:
+        self.init_store()
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text="comp-secret-123\n").returncode, 0)
+
+        env = self.base_env.copy()
+        env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{env.get('PATH', '')}"
+
+        z_hook = self.run_sec("hook", "zsh")
+        self.assertIn("_sec()", z_hook.stdout)
+        self.assertIn("compdef _sec sec", z_hook.stdout)
+
+        b_hook = self.run_sec("hook", "bash")
+        self.assertIn("_sec_complete()", b_hook.stdout)
+        self.assertIn("complete -F _sec_complete sec", b_hook.stdout)
+
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            proc = subprocess.run(
+                [shell_path, "-u", "-c", f'eval "$(command sec hook {shell_name})"; sec use svc_a; test "$TOKEN_A" = "comp-secret-123"; sec clear; echo COMP_OK'],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "COMP_OK")
 
 
 if __name__ == "__main__":

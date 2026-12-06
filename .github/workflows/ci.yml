@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y age shellcheck zsh
+          curl -fsSL "https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64" -o /tmp/sops
+          chmod 755 /tmp/sops
+          sudo mv /tmp/sops /usr/local/bin/sops
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sops age
+
+      - name: Verify tool versions
+        run: |
+          sops --version
+          age-keygen --version
+          python3 --version
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Test install.sh
+        run: |
+          ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill
+          /tmp/sec-bin/sec --help
+          test -f /tmp/sec-skill/SKILL.md
+          ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill --uninstall
+
+      - name: Lint shell scripts and test Python package install
+        if: runner.os == 'Linux'
+        run: |
+          shellcheck install.sh examples/wrapper.sh.example
+          python3 -m pip install --no-deps .
+          sec --help

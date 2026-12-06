@@ -1,0 +1,1459 @@
+#!/usr/bin/env python3
+"""Minimal secrets manager wrapper around sops + age (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+
+DEFAULT_SEC_FILE = pathlib.Path("~/.config/secrets/env.sops.yaml")
+DEFAULT_AGE_KEY_FILE = pathlib.Path("~/.config/sops/age/keys.txt")
+
+GROUP_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:\{\}\s*)?(?:#.*)?$")
+KEY_RE = re.compile(
+    r'^\s{2,}(?:"([A-Za-z_][A-Za-z0-9_]*)"|\'([A-Za-z_][A-Za-z0-9_]*)\'|([A-Za-z_][A-Za-z0-9_]*)):\s'
+)
+VALID_GROUP_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+VALID_TOOL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+AGE_PUB_RE = re.compile(r"^#\s*public key:\s*(age1[0-9a-z]+)\s*$", re.MULTILINE)
+IMPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+SHIM_MARKER_RE = re.compile(r"^#\s*Managed by sec shim \(target=([^)\r\n]+)\)", re.MULTILINE)
+
+
+def get_sec_file() -> pathlib.Path:
+    raw = os.environ.get("SEC_FILE")
+    return (pathlib.Path(raw) if raw else DEFAULT_SEC_FILE).expanduser()
+
+
+def get_age_key_file() -> pathlib.Path:
+    raw = os.environ.get("SOPS_AGE_KEY_FILE")
+    return (pathlib.Path(raw) if raw else DEFAULT_AGE_KEY_FILE).expanduser()
+
+
+def sops_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if "SOPS_AGE_KEY_FILE" not in env:
+        age_key_file = get_age_key_file()
+        if age_key_file.exists():
+            env["SOPS_AGE_KEY_FILE"] = str(age_key_file)
+    return env
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"sec: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def extract_age_public_key(age_key_file: pathlib.Path) -> str:
+    if shutil.which("age-keygen"):
+        proc = subprocess.run(
+            ["age-keygen", "-y", str(age_key_file)],
+            capture_output=True,
+            text=True,
+        )
+        pub = proc.stdout.strip()
+        if proc.returncode == 0 and pub.startswith("age1"):
+            return pub
+
+    m = AGE_PUB_RE.search(age_key_file.read_text(encoding="utf-8"))
+    if m:
+        return m.group(1)
+
+    die(f"could not derive age public key from {age_key_file} (install 'age')")
+    return ""
+
+
+def generate_age_keypair(age_key_file: pathlib.Path) -> None:
+    age_key_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(age_key_file.parent, 0o700)
+
+    if not shutil.which("age-keygen"):
+        die("'age-keygen' not found in PATH; install 'age' first")
+        return
+
+    with tempfile.TemporaryDirectory(dir=age_key_file.parent) as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        tmp_key = pathlib.Path(tmpdir) / "keys.txt"
+        proc = subprocess.run(
+            ["age-keygen", "-o", str(tmp_key)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or f"age-keygen exited with {proc.returncode}"
+            die(f"failed to generate age keypair: {err}")
+        os.chmod(tmp_key, 0o600)
+        os.replace(tmp_key, age_key_file)
+    os.chmod(age_key_file, 0o600)
+
+
+def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
+    """Extract group names, key names, and non-ENC comments from YAML text (ignores values)."""
+    meta: dict[str, list[tuple[str, str]]] = {}
+    current_group: str | None = None
+    pending_comments: list[str] = []
+
+    for raw_line in text.splitlines():
+        if raw_line.rstrip() == "sops:":
+            break
+        stripped = raw_line.strip()
+        if not stripped:
+            pending_comments.clear()
+            continue
+        if stripped.startswith("#"):
+            comment_text = stripped.lstrip("#").strip()
+            if (
+                current_group is not None
+                and comment_text
+                and not comment_text.startswith("ENC[")
+            ):
+                pending_comments.append(comment_text)
+            continue
+
+        # Top-level group header
+        if not raw_line[0].isspace():
+            m_grp = GROUP_RE.match(raw_line)
+            if m_grp:
+                current_group = m_grp.group(1)
+                if current_group == "sops":
+                    break
+                meta.setdefault(current_group, [])
+            else:
+                current_group = None
+            pending_comments.clear()
+            continue
+
+        # Indented key inside current group
+        if current_group is not None:
+            m_key = KEY_RE.match(raw_line)
+            if m_key:
+                key = m_key.group(1) or m_key.group(2) or m_key.group(3)
+                desc = "; ".join(pending_comments)
+                meta[current_group].append((key, desc))
+                pending_comments.clear()
+
+    return meta
+
+
+def parse_yaml_meta(path: pathlib.Path) -> dict[str, list[tuple[str, str]]]:
+    """Read group/key names and plaintext comments from YAML without decrypting."""
+    if not path.exists():
+        die(f"secrets file not found: {path}")
+    return parse_yaml_meta_text(path.read_text(encoding="utf-8"))
+
+
+def decrypt_all(
+    sec_file: pathlib.Path,
+) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, str]]]:
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    proc = subprocess.run(
+        ["sops", "--decrypt", "--output-type", "json", str(sec_file)],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
+        die(f"failed to decrypt {sec_file}: {err}")
+
+    try:
+        raw_data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        die(f"invalid decrypted JSON from sops: {exc}")
+
+    if not isinstance(raw_data, dict):
+        die("unexpected top-level structure in secrets file (expected mapping)")
+
+    groups: dict[str, dict[str, str]] = {}
+    flat: dict[str, tuple[str, str]] = {}
+
+    for group, mapping in raw_data.items():
+        if group == "sops":
+            continue
+        if not isinstance(mapping, dict):
+            die(f"group '{group}' must map to key/value pairs")
+        gmap: dict[str, str] = {}
+        for key, val in mapping.items():
+            if not isinstance(val, str):
+                val = str(val) if val is not None else ""
+            if key in flat:
+                prev_group, _ = flat[key]
+                die(f"duplicate key '{key}' found in groups '{prev_group}' and '{group}'")
+            gmap[key] = val
+            flat[key] = (group, val)
+        groups[group] = gmap
+
+    return groups, flat
+
+
+def resolve_targets(
+    spec: str,
+    groups: dict[str, dict[str, str]],
+    flat: dict[str, tuple[str, str]],
+) -> dict[str, str]:
+    tokens = [tok.strip() for tok in spec.split(",")]
+    if not spec.strip() or any(not tok for tok in tokens):
+        die(f"invalid target specification: {spec!r}")
+
+    selected: dict[str, str] = {}
+    for tok in tokens:
+        if tok == "all":
+            for gmap in groups.values():
+                selected.update(gmap)
+        elif "." in tok:
+            group, key = tok.split(".", 1)
+            if group not in groups or key not in groups[group]:
+                die(f"unknown secret target: {tok}")
+            selected[key] = groups[group][key]
+        elif tok in groups:
+            selected.update(groups[tok])
+        elif tok in flat:
+            _, val = flat[tok]
+            selected[tok] = val
+        else:
+            die(f"unknown group or key: {tok}")
+
+    return selected
+
+
+def split_run_command(remainder: list[str]) -> list[str]:
+    if remainder and remainder[0] == "--":
+        remainder = remainder[1:]
+    if not remainder:
+        die("missing command after target (expected: sec run <targets> -- <cmd...>)")
+    return remainder
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+
+    sec_file = get_sec_file()
+    age_key_file = get_age_key_file()
+    sops_cfg = sec_file.parent / ".sops.yaml"
+
+    sec_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(sec_file.parent, 0o700)
+
+    if not age_key_file.exists():
+        generate_age_keypair(age_key_file)
+        age_state = "created"
+    else:
+        os.chmod(age_key_file, 0o600)
+        age_state = "existing"
+
+    pub = extract_age_public_key(age_key_file)
+
+    if not sops_cfg.exists() or args.force:
+        cfg_content = (
+            "creation_rules:\n"
+            "  - path_regex: \\.sops\\.(yaml|yml|env|json)$\n"
+            f"    age: {pub}\n"
+        )
+        sops_cfg.write_text(cfg_content, encoding="utf-8")
+        os.chmod(sops_cfg, 0o644)
+        cfg_state = "created" if not args.force else "written"
+    else:
+        cfg_state = "existing"
+
+    if not sec_file.exists() or args.force:
+        starter_yaml = (
+            "# Managed by sops + age via `sec`.\n"
+            "# Keys and comments are listed by `sec ls`; values remain encrypted on disk.\n\n"
+            "default:\n"
+            "  # Replace or remove this placeholder with `sec set` / `sec unset`\n"
+            '  EXAMPLE_KEY: "replace-me"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chmod(tmpdir, 0o700)
+            tmp_in = pathlib.Path(tmpdir) / "env.sops.yaml"
+            tmp_in.write_text(starter_yaml, encoding="utf-8")
+            os.chmod(tmp_in, 0o600)
+            proc = subprocess.run(
+                [
+                    "sops",
+                    "--config",
+                    str(sops_cfg),
+                    "--encrypt",
+                    "--age",
+                    pub,
+                    "--input-type",
+                    "yaml",
+                    "--output-type",
+                    "yaml",
+                    str(tmp_in),
+                ],
+                env=sops_env(),
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
+                die(f"failed to initialize {sec_file}: {err}")
+
+        tmp_dest: pathlib.Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".sec-init.", dir=sec_file.parent)
+            tmp_dest = pathlib.Path(tmp_name)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(proc.stdout)
+            os.replace(tmp_dest, sec_file)
+            tmp_dest = None
+            os.chmod(sec_file, 0o600)
+        finally:
+            if tmp_dest is not None and tmp_dest.exists():
+                tmp_dest.unlink()
+        sec_state = "created" if not args.force else "written"
+    else:
+        sec_state = "existing"
+
+    print("Initialized sec:")
+    print(f"  age key ({age_state}):     {age_key_file} (public: {pub})")
+    print(f"  sops config ({cfg_state}): {sops_cfg}")
+    print(f"  secrets ({sec_state}):     {sec_file}")
+    print(f"Back up {age_key_file} to a password manager; never commit it to Git.")
+    return 0
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    sec_file = get_sec_file()
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    meta: dict[str, list[tuple[str, str]]] | None = None
+    if (
+        not args.no_decrypt
+        and shutil.which("sops")
+        and ("SOPS_AGE_KEY" in os.environ or get_age_key_file().exists())
+    ):
+        proc = subprocess.run(
+            ["sops", "--decrypt", "--output-type", "yaml", str(sec_file)],
+            env=sops_env(),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            meta = parse_yaml_meta_text(proc.stdout)
+
+    if meta is None:
+        meta = parse_yaml_meta(sec_file)
+
+    if args.group:
+        if args.group not in meta:
+            die(f"unknown group: {args.group}")
+        meta = {args.group: meta[args.group]}
+
+    if args.json:
+        payload = {
+            "file": str(sec_file),
+            "groups": {
+                grp: [{"key": k, "description": desc} for k, desc in items]
+                for grp, items in meta.items()
+            },
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    for idx, (grp, items) in enumerate(meta.items()):
+        if idx > 0:
+            print()
+        print(f"[{grp}]")
+        if not items:
+            print("  (empty)")
+            continue
+        width = max(len(k) for k, _ in items)
+        for k, desc in items:
+            if desc:
+                print(f"  {k:<{width}}  # {desc}")
+            else:
+                print(f"  {k}")
+    return 0
+
+
+def cmd_edit(_args: argparse.Namespace) -> int:
+    sec_file = get_sec_file()
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+    os.execvpe("sops", ["sops", str(sec_file)], sops_env())
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    sec_file = get_sec_file()
+    group = args.group
+    key = args.key
+
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if not VALID_KEY_RE.match(key):
+        die(f"invalid key name: {key!r}")
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    if sys.stdin.isatty():
+        val = getpass.getpass(f"Value for {group}.{key}: ")
+    else:
+        val = sys.stdin.read().rstrip("\r\n")
+
+    if not val:
+        die("refusing to store empty value")
+
+    meta = parse_yaml_meta(sec_file)
+    if group in meta:
+        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
+        stdin_payload = json.dumps(val)
+    else:
+        index_expr = f"[{json.dumps(group)}]"
+        stdin_payload = json.dumps({key: val})
+
+    proc = subprocess.run(
+        ["sops", "set", "--value-stdin", str(sec_file), index_expr],
+        input=stdin_payload,
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+        die(f"failed to update {group}.{key}: {err}")
+
+    print(f"Saved {group}.{key} (len={len(val)})")
+    return 0
+
+
+def cmd_unset(args: argparse.Namespace) -> int:
+    sec_file = get_sec_file()
+    group = args.group
+    key = args.key
+
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if not VALID_KEY_RE.match(key):
+        die(f"invalid key name: {key!r}")
+
+    groups, _ = decrypt_all(sec_file)
+    if group not in groups or key not in groups[group]:
+        die(f"unknown key: {group}.{key}")
+
+    if len(groups[group]) == 1:
+        index_expr = f"[{json.dumps(group)}]"
+    else:
+        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
+
+    proc = subprocess.run(
+        ["sops", "unset", str(sec_file), index_expr],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
+        die(f"failed to remove {group}.{key}: {err}")
+
+    print(f"Removed {group}.{key}")
+    return 0
+
+
+def copy_to_clipboard(value: str) -> str:
+    candidates: list[tuple[str, list[str]]] = []
+
+    def add_candidate(backend: str, cmd: list[str]) -> None:
+        item = (backend, cmd)
+        if item not in candidates:
+            candidates.append(item)
+
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        add_candidate("wl-copy", ["wl-copy", "--sensitive"])
+        add_candidate("wl-copy", ["wl-copy"])
+    if sys.platform == "darwin" and shutil.which("pbcopy"):
+        add_candidate("pbcopy", ["pbcopy"])
+    if shutil.which("xclip"):
+        add_candidate("xclip", ["xclip", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        add_candidate("xsel", ["xsel", "--clipboard", "--input"])
+    if shutil.which("wl-copy"):
+        add_candidate("wl-copy", ["wl-copy", "--sensitive"])
+        add_candidate("wl-copy", ["wl-copy"])
+
+    if not candidates:
+        die("no clipboard tool found (install wl-copy, xclip, xsel, or pbcopy)")
+
+    last_err = ""
+    for backend, cmd in candidates:
+        # Clipboard daemons (wl-copy, xclip) fork and keep inherited FDs open;
+        # redirect stdout/stderr to DEVNULL so subprocess.run does not block on EOF.
+        proc = subprocess.run(
+            cmd,
+            input=value,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if proc.returncode == 0:
+            return backend
+        last_err = f"{cmd[0]} exited with {proc.returncode}"
+    die(f"clipboard copy failed: {last_err}")
+    return ""
+
+
+def schedule_clipboard_clear(backend: str, value: str, ttl: int) -> None:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    cleaner_script = (
+        "import hashlib, subprocess, sys, time\n"
+        "ttl = int(sys.argv[1])\n"
+        "backend = sys.argv[2]\n"
+        "expected = sys.argv[3]\n"
+        "time.sleep(ttl)\n"
+        "readers = {\n"
+        "    'wl-copy': ['wl-paste', '-n'],\n"
+        "    'pbcopy': ['pbpaste'],\n"
+        "    'xclip': ['xclip', '-o', '-selection', 'clipboard'],\n"
+        "    'xsel': ['xsel', '-ob'],\n"
+        "}\n"
+        "read_cmd = readers.get(backend)\n"
+        "if not read_cmd:\n"
+        "    sys.exit(0)\n"
+        "try:\n"
+        "    cur = subprocess.run(read_cmd, capture_output=True)\n"
+        "except OSError:\n"
+        "    sys.exit(0)\n"
+        "if cur.returncode != 0:\n"
+        "    sys.exit(0)\n"
+        "if hashlib.sha256(cur.stdout).hexdigest() != expected:\n"
+        "    sys.exit(0)\n"
+        "if backend == 'wl-copy':\n"
+        "    subprocess.run(['wl-copy', '--clear'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "elif backend == 'pbcopy':\n"
+        "    subprocess.run(['pbcopy'], input=b'', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "elif backend == 'xclip':\n"
+        "    subprocess.run(['xclip', '-selection', 'clipboard'], input=b'', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "elif backend == 'xsel':\n"
+        "    subprocess.run(['xsel', '-bc'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", cleaner_script, str(ttl), backend, digest],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    if args.ttl < 0:
+        die("--ttl must be non-negative", code=2)
+    if args.ttl > 0 and not args.clip:
+        die("--ttl requires -c/--clip", code=2)
+
+    if not args.clip and not args.print:
+        print(
+            "sec get: specify -c/--clip to copy to clipboard, --print to display in an interactive terminal, "
+            "or use 'sec run <group|KEY> -- <cmd...>'",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.print and not args.clip and not sys.stdout.isatty():
+        print(
+            "sec get: refusing --print on non-TTY stdout; use '-c' to copy or 'sec run <group|KEY> -- <cmd...>'",
+            file=sys.stderr,
+        )
+        return 2
+
+    sec_file = get_sec_file()
+    groups, flat = decrypt_all(sec_file)
+    target = args.target
+
+    if "." in target:
+        group, key = target.split(".", 1)
+        if group not in groups or key not in groups[group]:
+            die(f"unknown key: {target}")
+        val = groups[group][key]
+    elif target in flat:
+        key = target
+        _, val = flat[target]
+    else:
+        die(f"unknown key: {target}")
+
+    if args.clip:
+        backend = copy_to_clipboard(val)
+        if args.ttl > 0:
+            schedule_clipboard_clear(backend, val, args.ttl)
+            print(f"Copied {key} to clipboard (clears in {args.ttl}s).", file=sys.stderr)
+        else:
+            print(f"Copied {key} to clipboard.", file=sys.stderr)
+        return 0
+
+    sys.stdout.write(val + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def build_scoped_env(
+    flat: dict[str, tuple[str, str]],
+    selected: dict[str, str],
+) -> dict[str, str]:
+    """Return an environment with all other managed secrets scrubbed and only selected keys set."""
+    child_env = os.environ.copy()
+    for k in flat:
+        child_env.pop(k, None)
+    child_env.update(selected)
+    return child_env
+
+
+def build_redactor(selected: dict[str, str]) -> tuple[re.Pattern[bytes] | None, dict[bytes, bytes], int]:
+    patterns: dict[bytes, bytes] = {}
+    for key, val in selected.items():
+        if len(val) < 6:
+            continue
+        replacement = f"[REDACTED:{key}]".encode("utf-8")
+        candidates = [val.encode("utf-8")]
+        quoted = urllib.parse.quote(val, safe="")
+        if quoted != val:
+            candidates.append(quoted.encode("utf-8"))
+        if len(val) >= 8:
+            candidates.append(base64.b64encode(val.encode("utf-8")))
+        for pat in candidates:
+            if pat not in patterns:
+                patterns[pat] = replacement
+
+    if not patterns:
+        return None, {}, 0
+
+    ordered = sorted(patterns.keys(), key=len, reverse=True)
+    regex = re.compile(b"|".join(re.escape(p) for p in ordered))
+    max_len = len(ordered[0])
+    return regex, patterns, max_len
+
+
+def stream_redacted(
+    pipe,
+    dest_fd: int,
+    regex: re.Pattern[bytes] | None,
+    repl_map: dict[bytes, bytes],
+    max_pat_len: int,
+) -> None:
+    src_fd = pipe.fileno()
+    buf = b""
+    tail_len = max(0, max_pat_len - 1)
+
+    def repl(match: re.Match[bytes]) -> bytes:
+        return repl_map[match.group(0)]
+
+    def write_all(data: bytes) -> None:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(dest_fd, view[written:])
+
+    try:
+        while True:
+            chunk = os.read(src_fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            if regex is not None:
+                buf = regex.sub(repl, buf)
+            if tail_len == 0:
+                if buf:
+                    write_all(buf)
+                    buf = b""
+            elif len(buf) > tail_len:
+                flush_len = len(buf) - tail_len
+                write_all(buf[:flush_len])
+                buf = buf[flush_len:]
+
+        if buf:
+            if regex is not None:
+                buf = regex.sub(repl, buf)
+            write_all(buf)
+    finally:
+        pipe.close()
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = split_run_command(args.cmd)
+    sec_file = get_sec_file()
+    groups, flat = decrypt_all(sec_file)
+    selected = resolve_targets(args.targets, groups, flat)
+
+    child_env = build_scoped_env(flat, selected)
+    regex, repl_map, max_pat_len = build_redactor(selected)
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        die(f"command not found: {cmd[0]}", code=127)
+    except PermissionError:
+        die(f"permission denied: {cmd[0]}", code=126)
+
+    def forward_signal(signum: int, _frame) -> None:
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+    old_int = signal.signal(signal.SIGINT, forward_signal)
+    old_term = signal.signal(signal.SIGTERM, forward_signal)
+
+    t_out = threading.Thread(
+        target=stream_redacted,
+        args=(proc.stdout, sys.stdout.fileno(), regex, repl_map, max_pat_len),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=stream_redacted,
+        args=(proc.stderr, sys.stderr.fileno(), regex, repl_map, max_pat_len),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    try:
+        rc = proc.wait()
+        t_out.join()
+        t_err.join()
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+
+    return rc
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    cmd = split_run_command(args.cmd)
+    sec_file = get_sec_file()
+    groups, flat = decrypt_all(sec_file)
+    selected = resolve_targets(args.targets, groups, flat)
+
+    child_env = build_scoped_env(flat, selected)
+    try:
+        os.execvpe(cmd[0], cmd, child_env)
+    except FileNotFoundError:
+        die(f"command not found: {cmd[0]}", code=127)
+    except PermissionError:
+        die(f"permission denied: {cmd[0]}", code=126)
+    return 0
+
+
+def resolve_meta_keys(
+    spec: str,
+    meta: dict[str, list[tuple[str, str]]],
+) -> list[str]:
+    tokens = [tok.strip() for tok in spec.split(",")]
+    if not spec.strip() or any(not tok for tok in tokens):
+        die(f"invalid target specification: {spec!r}")
+
+    group_keys: dict[str, list[str]] = {
+        grp: [k for k, _ in items] for grp, items in meta.items()
+    }
+    flat_keys: set[str] = {k for keys in group_keys.values() for k in keys}
+
+    selected: list[str] = []
+    for tok in tokens:
+        if tok == "all":
+            for keys in group_keys.values():
+                selected.extend(keys)
+        elif "." in tok:
+            group, key = tok.split(".", 1)
+            if group not in group_keys or key not in group_keys[group]:
+                die(f"unknown secret target: {tok}")
+            selected.append(key)
+        elif tok in group_keys:
+            selected.extend(group_keys[tok])
+        elif tok in flat_keys:
+            selected.append(tok)
+        else:
+            die(f"unknown group or key: {tok}")
+
+    return list(dict.fromkeys(selected))
+
+
+def cmd_env(args: argparse.Namespace) -> int:
+    sec_file = get_sec_file()
+
+    if args.unset:
+        spec = ",".join(args.targets) if args.targets else "all"
+        meta = parse_yaml_meta(sec_file)
+        keys = resolve_meta_keys(spec, meta)
+        if keys:
+            print("unset " + " ".join(shlex.quote(k) for k in keys))
+        if sys.stdout.isatty():
+            print(
+                f'Note: stdout is a terminal, so nothing was unset in your shell. '
+                f'Run: eval "$(sec env --unset {spec})" (or \'sec clear\' with \'sec hook\').',
+                file=sys.stderr,
+            )
+        else:
+            active = [k for k in keys if k in os.environ]
+            if active:
+                print(f"Cleared from shell: {', '.join(active)}", file=sys.stderr)
+            else:
+                print("No active sec variables were set.", file=sys.stderr)
+        return 0
+
+    if not args.export and os.environ.get("DIRENV_IN_ENVRC") != "1":
+        print(
+            'sec env: prints shell exports for eval — intended for direnv (.envrc: eval "$(sec env <targets>)"). '
+            'For current shell use eval "$(sec env --export <targets>)" or \'sec use <targets>\'; '
+            "for single commands use 'sec run <targets> -- <cmd...>'.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not args.targets:
+        die("missing targets (expected: sec env [--export|--unset] <group|KEY,...>)")
+
+    spec = ",".join(args.targets)
+    groups, flat = decrypt_all(sec_file)
+    selected = resolve_targets(spec, groups, flat)
+
+    for key, val in selected.items():
+        print(f"export {key}={shlex.quote(val)}")
+
+    if args.export:
+        if sys.stdout.isatty():
+            print(
+                f'Note: stdout is a terminal, so nothing was exported to your shell. '
+                f'Run: eval "$(sec env --export {spec})" (or \'sec use {spec}\' with \'sec hook\').',
+                file=sys.stderr,
+            )
+        elif selected:
+            print(
+                f"Exported to shell: {', '.join(selected.keys())} (run 'sec clear' to unset)",
+                file=sys.stderr,
+            )
+        else:
+            print("No keys matched.", file=sys.stderr)
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    print(
+        """sec() {
+  local _sec_sub="${1:-}"
+  local _sec_out
+  case "$_sec_sub" in
+    use)
+      shift
+      _sec_out="$(command sec env --export "$@")" || return $?
+      eval "$_sec_out"
+      ;;
+    clear)
+      shift
+      _sec_out="$(command sec env --unset "$@")" || return $?
+      eval "$_sec_out"
+      ;;
+    *)
+      command sec "$@"
+      ;;
+  esac
+}"""
+    )
+    if args.shell == "zsh":
+        print(
+            r"""
+_sec() {
+  local -a subcmds targets
+  subcmds=(
+    'init:Initialize age keypair and encrypted secrets file'
+    'ls:List groups, keys, and comments'
+    'set:Set or rotate a key'
+    'unset:Remove a key'
+    'edit:Edit encrypted file in $EDITOR'
+    'get:Copy secret to clipboard'
+    'run:Run command with scoped secrets and redaction'
+    'exec:Exec command with scoped secrets'
+    'env:Print export or unset lines for eval'
+    'hook:Print shell wrapper and completions'
+    'use:Export targets into current shell'
+    'clear:Unset exported targets from current shell'
+    'shell:Spawn scoped subshell'
+    'shim:Manage wrapper shims'
+    'import:Import keys from a dotenv or shell file'
+    'check:Verify permissions and consistency'
+  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'sec subcommand' subcmds
+    return
+  fi
+  case "${words[2]}" in
+    shim)
+      if (( CURRENT == 3 )); then
+        compadd add ls rm
+        return
+      fi
+      if (( CURRENT >= 5 )) && [[ "${words[3]}" == "add" ]]; then
+        targets=(${(f)"$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"})
+        compadd -a targets
+      fi
+      ;;
+    run|exec|env|use|clear|shell|get|ls|list)
+      targets=(${(f)"$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"})
+      compadd -a targets
+      ;;
+  esac
+}
+if (( $+functions[compdef] )); then
+  compdef _sec sec
+fi"""
+        )
+    else:
+        print(
+            r"""
+_sec_complete() {
+  local cur subcmd targets
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  subcmd="${COMP_WORDS[1]:-}"
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "init ls set unset edit get run exec env hook use clear shell shim import check" -- "$cur") )
+    return 0
+  fi
+  case "$subcmd" in
+    shim)
+      if [ "$COMP_CWORD" -eq 2 ]; then
+        COMPREPLY=( $(compgen -W "add ls rm" -- "$cur") )
+        return 0
+      fi
+      if [ "$COMP_CWORD" -ge 4 ] && [ "${COMP_WORDS[2]:-}" = "add" ]; then
+        targets="$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"
+        COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
+      fi
+      ;;
+    run|exec|env|use|clear|shell|get|ls|list)
+      targets="$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"
+      COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
+      ;;
+  esac
+}
+if type complete >/dev/null 2>&1; then
+  complete -F _sec_complete sec
+fi"""
+        )
+    return 0
+
+
+def cmd_use(_args: argparse.Namespace) -> int:
+    print(
+        "sec use: shell hook is not active; add 'eval \"$(sec hook zsh)\"' (or bash) to your shell rc, "
+        "or run: eval \"$(sec env --export <targets>)\"",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def cmd_clear(_args: argparse.Namespace) -> int:
+    print(
+        "sec clear: shell hook is not active; add 'eval \"$(sec hook zsh)\"' (or bash) to your shell rc, "
+        "or run: eval \"$(sec env --unset all)\"",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def default_shim_bin_dir() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("XDG_BIN_HOME") or "~/.local/bin").expanduser()
+
+
+def read_shim_target(path: pathlib.Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            head = handle.read(512)
+    except OSError:
+        return None
+    m = SHIM_MARKER_RE.search(head)
+    return m.group(1) if m else None
+
+
+def render_shim_script(tool: str, target_spec: str) -> str:
+    return (
+        "#!/usr/bin/env bash\n"
+        f"# Managed by sec shim (target={target_spec})\n"
+        "set -euo pipefail\n\n"
+        f"TOOL_NAME={shlex.quote(tool)}\n"
+        f"SEC_TARGET={shlex.quote(target_spec)}\n\n"
+        "resolve_path() {\n"
+        '  local target="$1"\n'
+        "  if command -v realpath >/dev/null 2>&1; then\n"
+        '    realpath "$target"\n'
+        "  elif command -v python3 >/dev/null 2>&1; then\n"
+        "    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' \"$target\"\n"
+        "  else\n"
+        '    printf \'%s\\n\' "$target"\n'
+        "  fi\n"
+        "}\n\n"
+        'self_real="$(resolve_path "$0")"\n'
+        'self_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"\n'
+        'real_bin=""\n\n'
+        'IFS=: read -r -a path_dirs <<< "${PATH:-}"\n'
+        'for dir in "${path_dirs[@]}"; do\n'
+        '  [ -n "$dir" ] || dir="."\n'
+        '  cand="$dir/$TOOL_NAME"\n'
+        '  if [ -x "$cand" ] && [ ! -d "$cand" ]; then\n'
+        '    cand_real="$(resolve_path "$cand")"\n'
+        '    if [ "$cand_real" != "$self_real" ]; then\n'
+        '      real_bin="$cand"\n'
+        "      break\n"
+        "    fi\n"
+        "  fi\n"
+        "done\n\n"
+        'if [ -z "$real_bin" ]; then\n'
+        '  printf \'%s: underlying binary not found in PATH\\n\' "$TOOL_NAME" >&2\n'
+        "  exit 127\n"
+        "fi\n\n"
+        'sec_bin="$(command -v sec 2>/dev/null || true)"\n'
+        'if [ -z "$sec_bin" ] && [ -x "$self_dir/sec" ]; then\n'
+        '  sec_bin="$self_dir/sec"\n'
+        "fi\n\n"
+        'sec_file="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"\n'
+        'age_key_file="${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}"\n\n'
+        'if [ -n "$sec_bin" ] && [ -r "$sec_file" ] && { [ -n "${SOPS_AGE_KEY:-}" ] || [ -r "$age_key_file" ]; }; then\n'
+        '  exec "$sec_bin" exec "$SEC_TARGET" -- "$real_bin" "$@"\n'
+        "fi\n\n"
+        'exec "$real_bin" "$@"\n'
+    )
+
+
+def cmd_shim_add(args: argparse.Namespace) -> int:
+    tool = args.tool
+    if not VALID_TOOL_RE.match(tool) or tool == "sec":
+        die(f"invalid shim tool name: {tool!r}")
+
+    spec = ",".join(args.targets)
+    sec_file = get_sec_file()
+    meta = parse_yaml_meta(sec_file)
+    resolve_meta_keys(spec, meta)
+
+    bin_dir = pathlib.Path(args.bin_dir).expanduser()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target_path = bin_dir / tool
+
+    if target_path.is_dir():
+        die(f"refusing to overwrite directory at {target_path}")
+    if target_path.exists() or target_path.is_symlink():
+        existing_target = read_shim_target(target_path)
+        if existing_target is None and not args.force:
+            die(f"refusing to overwrite existing file {target_path} (pass --force to replace)")
+        if target_path.is_symlink():
+            target_path.unlink()
+
+    target_path.write_text(render_shim_script(tool, spec), encoding="utf-8")
+    os.chmod(target_path, 0o755)
+    print(f"Installed shim: {target_path} -> {spec}")
+    return 0
+
+
+def cmd_shim_ls(args: argparse.Namespace) -> int:
+    bin_dir = pathlib.Path(args.bin_dir).expanduser()
+    if not bin_dir.is_dir():
+        print(f"No shims found in {bin_dir}.")
+        return 0
+
+    found: list[tuple[str, str]] = []
+    for entry in sorted(bin_dir.iterdir(), key=lambda p: p.name):
+        target = read_shim_target(entry)
+        if target is not None:
+            found.append((entry.name, target))
+
+    if not found:
+        print(f"No shims found in {bin_dir}.")
+        return 0
+
+    width = max(len(name) for name, _ in found)
+    for name, target in found:
+        print(f"{name:<{width}}  ->  {target}")
+    return 0
+
+
+def cmd_shim_rm(args: argparse.Namespace) -> int:
+    tool = args.tool
+    if not VALID_TOOL_RE.match(tool):
+        die(f"invalid shim tool name: {tool!r}")
+
+    target_path = pathlib.Path(args.bin_dir).expanduser() / tool
+    if not target_path.exists() and not target_path.is_symlink():
+        die(f"shim not found: {target_path}")
+    if read_shim_target(target_path) is None:
+        die(f"refusing to remove unmanaged file: {target_path}")
+
+    target_path.unlink()
+    print(f"Removed shim: {target_path}")
+    return 0
+
+
+def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
+    """Parse KEY=VALUE / export KEY=VALUE lines into (key, value, warn_dollar)."""
+    items: list[tuple[str, str, bool]] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = IMPORT_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        key, raw_rhs = m.group(1), m.group(2).strip()
+        warn_dollar = False
+        if len(raw_rhs) >= 2 and raw_rhs[0] == "'" and raw_rhs[-1] == "'":
+            val = raw_rhs[1:-1]
+        elif len(raw_rhs) >= 2 and raw_rhs[0] == '"' and raw_rhs[-1] == '"':
+            inner = raw_rhs[1:-1]
+            val = inner.replace(r'\"', '"').replace(r"\\", "\\")
+            warn_dollar = "$" in val
+        else:
+            val = raw_rhs
+            warn_dollar = "$" in val
+        if val:
+            items.append((key, val, warn_dollar))
+    return items
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    group = args.group
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+
+    sec_file = get_sec_file()
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    if args.file == "-":
+        raw_text = sys.stdin.read()
+    else:
+        src_path = pathlib.Path(args.file).expanduser()
+        if not src_path.is_file():
+            die(f"source file not found: {src_path}")
+        raw_text = src_path.read_text(encoding="utf-8")
+
+    parsed = parse_env_assignments(raw_text)
+    parsed_map: dict[str, tuple[str, bool]] = {}
+    for k, v, warn_dollar in parsed:
+        parsed_map[k] = (v, warn_dollar)
+
+    if args.keys:
+        requested = [tok.strip() for tok in args.keys.split(",") if tok.strip()]
+        if not requested:
+            die("--keys must contain at least one key name")
+        filtered: dict[str, tuple[str, bool]] = {}
+        for req in requested:
+            if req not in parsed_map:
+                print(f"Warning: {req} not found in source file", file=sys.stderr)
+            else:
+                filtered[req] = parsed_map[req]
+        parsed_map = filtered
+
+    meta = parse_yaml_meta(sec_file)
+    existing_map = {k: g for g, entries in meta.items() for k, _ in entries}
+
+    to_import: dict[str, str] = {}
+    skipped_existing: list[str] = []
+
+    for key, (val, warn_dollar) in parsed_map.items():
+        if warn_dollar:
+            print(f"Warning: {key} contains '$' (not shell-expanded)", file=sys.stderr)
+        if key in existing_map:
+            if existing_map[key] != group:
+                print(
+                    f"Skipping {key}: already exists in group '{existing_map[key]}'",
+                    file=sys.stderr,
+                )
+                continue
+            if not args.overwrite:
+                skipped_existing.append(key)
+                continue
+        to_import[key] = val
+
+    if args.dry_run:
+        names = ", ".join(to_import.keys()) if to_import else "none"
+        print(
+            f"Dry run for group '{group}': would import {len(to_import)} key(s) ({names}), "
+            f"skipped {len(skipped_existing)} existing."
+        )
+        return 0
+
+    if not to_import:
+        print(f"Imported 0 key(s) into '{group}' (skipped {len(skipped_existing)} existing).")
+        return 0
+
+    env = sops_env()
+    if group not in meta:
+        proc = subprocess.run(
+            ["sops", "set", "--value-stdin", str(sec_file), f"[{json.dumps(group)}]"],
+            input=json.dumps(to_import),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+            die(f"failed to import into {group}: {err}")
+    else:
+        for key, val in to_import.items():
+            proc = subprocess.run(
+                [
+                    "sops",
+                    "set",
+                    "--value-stdin",
+                    str(sec_file),
+                    f"[{json.dumps(group)}][{json.dumps(key)}]",
+                ],
+                input=json.dumps(val),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+                die(f"failed to import {group}.{key}: {err}")
+
+    suffix = f" (skipped {len(skipped_existing)} existing)" if skipped_existing else ""
+    print(f"Imported {len(to_import)} key(s) into '{group}': {', '.join(to_import.keys())}{suffix}")
+    return 0
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    spec = ",".join(args.targets)
+    sec_file = get_sec_file()
+    groups, flat = decrypt_all(sec_file)
+    selected = resolve_targets(spec, groups, flat)
+
+    child_env = build_scoped_env(flat, selected)
+    child_env["SEC_SHELL"] = spec
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    keys_label = ", ".join(selected.keys()) if selected else "(none)"
+    print(
+        f"Entering subshell with: {keys_label} (type 'exit' or Ctrl-D to clear)",
+        file=sys.stderr,
+    )
+    try:
+        os.execvpe(shell, [shell], child_env)
+    except FileNotFoundError:
+        die(f"shell not found: {shell}", code=127)
+    except PermissionError:
+        die(f"permission denied: {shell}", code=126)
+    return 0
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    errors: list[str] = []
+    sec_file = get_sec_file()
+    age_key_file = get_age_key_file()
+    sops_cfg = sec_file.parent / ".sops.yaml"
+
+    if not shutil.which("sops"):
+        errors.append("sops binary not found in PATH")
+
+    if not age_key_file.exists():
+        errors.append(f"age key file missing: {age_key_file}")
+    else:
+        mode = stat.S_IMODE(age_key_file.stat().st_mode)
+        if mode != 0o600:
+            errors.append(f"age key file permissions must be 0600, got {oct(mode)}: {age_key_file}")
+
+    if not sops_cfg.exists():
+        errors.append(f"sops config missing: {sops_cfg}")
+
+    if not sec_file.exists():
+        errors.append(f"secrets file missing: {sec_file}")
+    else:
+        mode = stat.S_IMODE(sec_file.stat().st_mode)
+        if mode != 0o600:
+            errors.append(f"secrets file permissions must be 0600, got {oct(mode)}: {sec_file}")
+
+    if errors:
+        for err in errors:
+            print(f"sec check: ERROR: {err}", file=sys.stderr)
+        return 1
+
+    meta = parse_yaml_meta(sec_file)
+    groups, flat = decrypt_all(sec_file)
+
+    for grp, mapping in groups.items():
+        for k, v in mapping.items():
+            if not isinstance(v, str) or not v:
+                errors.append(f"empty or non-string value for {grp}.{k}")
+
+    meta_groups = {g: [k for k, _ in items] for g, items in meta.items()}
+    dec_groups = {g: list(mapping.keys()) for g, mapping in groups.items()}
+    if list(meta_groups.keys()) != list(dec_groups.keys()):
+        errors.append(
+            f"plaintext group headers {list(meta_groups.keys())} != decrypted groups {list(dec_groups.keys())}"
+        )
+    else:
+        for g in meta_groups:
+            if set(meta_groups[g]) != set(dec_groups[g]) or len(meta_groups[g]) != len(dec_groups[g]):
+                errors.append(
+                    f"key mismatch in group '{g}': metadata={meta_groups[g]} vs decrypted={dec_groups[g]}"
+                )
+
+    if errors:
+        for err in errors:
+            print(f"sec check: ERROR: {err}", file=sys.stderr)
+        return 1
+
+    print(f"OK: {len(groups)} groups, {len(flat)} keys")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sec",
+        description="Manage encrypted sops/age environment variables and inject them per command.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize age keypair, .sops.yaml, and encrypted secrets file")
+    p_init.add_argument("--force", action="store_true", help="Overwrite .sops.yaml and secrets file (keeps existing age key)")
+    p_init.set_defaults(func=cmd_init)
+
+    p_ls = sub.add_parser("ls", aliases=["list"], help="List groups, keys, and comments (never prints values)")
+    p_ls.add_argument("group", nargs="?", help="Optional group filter")
+    p_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_ls.add_argument("--no-decrypt", action="store_true", help="Read encrypted file only without decrypting comments")
+    p_ls.set_defaults(func=cmd_ls)
+
+    p_edit = sub.add_parser("edit", help="Edit encrypted secrets file with sops")
+    p_edit.set_defaults(func=cmd_edit)
+
+    p_set = sub.add_parser("set", help="Set or rotate a single key in a group")
+    p_set.add_argument("group", help="Group name (e.g. llm, ops, app)")
+    p_set.add_argument("key", help="Environment variable name")
+    p_set.set_defaults(func=cmd_set)
+
+    p_unset = sub.add_parser("unset", aliases=["rm"], help="Remove a key from a group")
+    p_unset.add_argument("group", help="Group name (e.g. llm, ops, app)")
+    p_unset.add_argument("key", help="Environment variable name")
+    p_unset.set_defaults(func=cmd_unset)
+
+    p_get = sub.add_parser("get", help="Copy a secret to clipboard (-c) or print with --print on TTY")
+    mode_grp = p_get.add_mutually_exclusive_group()
+    mode_grp.add_argument("-c", "--clip", action="store_true", help="Copy secret to clipboard")
+    mode_grp.add_argument("--print", action="store_true", help="Print secret to interactive TTY stdout")
+    p_get.add_argument(
+        "--ttl",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="Clear clipboard after N seconds if unchanged (with -c)",
+    )
+    p_get.add_argument("target", help="KEY or group.KEY")
+    p_get.set_defaults(func=cmd_get)
+
+    p_run = sub.add_parser("run", help="Run a command with selected secrets injected and stdout/stderr redacted")
+    p_run.add_argument("targets", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
+    p_run.set_defaults(func=cmd_run)
+
+    p_exec = sub.add_parser("exec", help="Exec directly into a command with selected secrets injected")
+    p_exec.add_argument("targets", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_env = sub.add_parser(
+        "env",
+        help='Print shell export/unset statements for eval (used by .envrc or \'eval "$(sec env --export ...)"\')',
+    )
+    env_mode = p_env.add_mutually_exclusive_group()
+    env_mode.add_argument(
+        "--export",
+        action="store_true",
+        help='Print export lines to load into current shell via eval "$(sec env --export <targets>)"',
+    )
+    env_mode.add_argument(
+        "--unset",
+        action="store_true",
+        help='Print unset lines to clear current shell via eval "$(sec env --unset [targets])"',
+    )
+    p_env.add_argument("targets", nargs="*", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_env.set_defaults(func=cmd_env)
+
+    p_hook = sub.add_parser("hook", help="Print shell wrapper enabling 'sec use' and 'sec clear'")
+    p_hook.add_argument("shell", choices=["zsh", "bash"], help="Target shell")
+    p_hook.set_defaults(func=cmd_hook)
+
+    p_use = sub.add_parser("use", help="Export targets into current shell (requires 'eval \"$(sec hook <shell>)\"')")
+    p_use.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
+    p_use.set_defaults(func=cmd_use)
+
+    p_clear = sub.add_parser("clear", help="Unset exported targets from current shell (requires shell hook)")
+    p_clear.add_argument("targets", nargs="*", help="Optional groups/keys to unset (default: all)")
+    p_clear.set_defaults(func=cmd_clear)
+
+    p_shell = sub.add_parser("shell", help="Spawn a temporary subshell with selected secrets injected")
+    p_shell.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
+    p_shell.set_defaults(func=cmd_shell)
+
+    p_shim = sub.add_parser("shim", help="Generate and manage transparent CLI wrapper shims")
+    shim_sub = p_shim.add_subparsers(dest="shim_cmd", required=True)
+    default_bin = str(default_shim_bin_dir())
+
+    p_shim_add = shim_sub.add_parser("add", help="Create or update a CLI wrapper shim")
+    p_shim_add.add_argument("tool", help="CLI executable name (e.g. codex, mycli)")
+    p_shim_add.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
+    p_shim_add.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
+    p_shim_add.add_argument("--force", action="store_true", help="Overwrite an existing non-shim file")
+    p_shim_add.set_defaults(func=cmd_shim_add)
+
+    p_shim_ls = shim_sub.add_parser("ls", aliases=["list"], help="List shims managed by sec")
+    p_shim_ls.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
+    p_shim_ls.set_defaults(func=cmd_shim_ls)
+
+    p_shim_rm = shim_sub.add_parser("rm", help="Remove a shim created by sec")
+    p_shim_rm.add_argument("tool", help="Shim executable name to remove")
+    p_shim_rm.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
+    p_shim_rm.set_defaults(func=cmd_shim_rm)
+
+    p_import = sub.add_parser("import", help="Import KEY=VALUE entries from a dotenv or shell file")
+    p_import.add_argument("group", help="Target group name")
+    p_import.add_argument("file", help="Path to source file (or '-' for stdin)")
+    p_import.add_argument("--keys", help="Comma-separated subset of keys to import")
+    p_import.add_argument("--dry-run", action="store_true", help="Show what would be imported without writing")
+    p_import.add_argument("--overwrite", action="store_true", help="Overwrite existing keys in the target group")
+    p_import.set_defaults(func=cmd_import)
+
+    p_check = sub.add_parser("check", help="Validate key permissions, encryption, and metadata consistency")
+    p_check.set_defaults(func=cmd_check)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
