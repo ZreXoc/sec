@@ -749,17 +749,25 @@ def cmd_env(args: argparse.Namespace) -> int:
         keys = resolve_meta_keys(spec, meta)
         if keys:
             print("unset " + " ".join(shlex.quote(k) for k in keys))
-        active = [k for k in keys if k in os.environ]
-        if active:
-            print(f"Cleared from shell: {', '.join(active)}", file=sys.stderr)
+        if sys.stdout.isatty():
+            print(
+                f'Note: stdout is a terminal, so nothing was unset in your shell. '
+                f'Run: eval "$(sec env --unset {spec})" (or \'sec clear\' with \'sec hook\').',
+                file=sys.stderr,
+            )
         else:
-            print("No active sec variables were set.", file=sys.stderr)
+            active = [k for k in keys if k in os.environ]
+            if active:
+                print(f"Cleared from shell: {', '.join(active)}", file=sys.stderr)
+            else:
+                print("No active sec variables were set.", file=sys.stderr)
         return 0
 
     if not args.export and os.environ.get("DIRENV_IN_ENVRC") != "1":
         print(
-            "sec env: only allowed inside direnv (.envrc), or with --export / --unset; "
-            "use 'sec run <group|KEY> -- <cmd...>' instead",
+            'sec env: prints shell exports for eval — intended for direnv (.envrc: eval "$(sec env <targets>)"). '
+            'For current shell use eval "$(sec env --export <targets>)" or \'sec use <targets>\'; '
+            "for single commands use 'sec run <targets> -- <cmd...>'.",
             file=sys.stderr,
         )
         return 2
@@ -775,7 +783,13 @@ def cmd_env(args: argparse.Namespace) -> int:
         print(f"export {key}={shlex.quote(val)}")
 
     if args.export:
-        if selected:
+        if sys.stdout.isatty():
+            print(
+                f'Note: stdout is a terminal, so nothing was exported to your shell. '
+                f'Run: eval "$(sec env --export {spec})" (or \'sec use {spec}\' with \'sec hook\').',
+                file=sys.stderr,
+            )
+        elif selected:
             print(
                 f"Exported to shell: {', '.join(selected.keys())} (run 'sec clear' to unset)",
                 file=sys.stderr,
@@ -959,10 +973,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
     p_exec.set_defaults(func=cmd_exec)
 
-    p_env = sub.add_parser("env", help="Emit shell exports (direnv .envrc, or --export / --unset)")
+    p_env = sub.add_parser(
+        "env",
+        help='Print shell export/unset statements for eval (used by .envrc or \'eval "$(sec env --export ...)"\')',
+    )
     env_mode = p_env.add_mutually_exclusive_group()
-    env_mode.add_argument("--export", action="store_true", help="Emit export statements for eval into current shell")
-    env_mode.add_argument("--unset", action="store_true", help="Emit unset statements for eval into current shell")
+    env_mode.add_argument(
+        "--export",
+        action="store_true",
+        help='Print export lines to load into current shell via eval "$(sec env --export <targets>)"',
+    )
+    env_mode.add_argument(
+        "--unset",
+        action="store_true",
+        help='Print unset lines to clear current shell via eval "$(sec env --unset [targets])"',
+    )
     p_env.add_argument("targets", nargs="*", help="Comma-separated groups, keys, group.KEY, or 'all'")
     p_env.set_defaults(func=cmd_env)
 

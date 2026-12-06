@@ -60,7 +60,7 @@ sec check
 | `sec get -c <KEY \| group.KEY>` | Copy a secret to the clipboard (`--print` for TTY stdout) |
 | `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
 | `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys (for TUI/wrappers) |
-| `sec env [--export \| --unset] [targets]` | Emit `export` (inside `direnv`, or `--export`) / `unset` (`--unset`) lines |
+| `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
 | `sec hook <zsh \| bash>` | Print shell wrapper enabling `sec use` and `sec clear` |
 | `sec use <targets>` | Export selected targets into current shell (with shell hook) |
 | `sec clear [targets]` | Unset exported targets from current shell (with shell hook) |
