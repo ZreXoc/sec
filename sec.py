@@ -1481,7 +1481,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_shell.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
     p_shell.set_defaults(func=cmd_shell)
 
-    p_shim = sub.add_parser("shim", help="List, create, or remove 3-line CLI wrapper shims")
+    p_shim = sub.add_parser("shim", help="List, create, or remove PATH wrapper shims that exec with scoped keys")
     p_shim.add_argument("tool", nargs="?", help="CLI executable name (omit to list shims)")
     p_shim.add_argument("targets", nargs="*", help="Groups, keys, group.KEY, or 'all'")
     p_shim.add_argument("-d", "--rm", dest="remove", metavar="TOOL", help="Remove a shim created by sec")

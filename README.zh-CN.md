@@ -86,15 +86,15 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 ### CLI 封装与 Shell 自动包装
 
-在 `$PATH` 靠前位置（如 `~/.local/bin`）生成 3 行包装脚本，包括非交互调度器拉起时也会自动注入所需分组：
+在 `~/.local/bin/<tool>`（`$PATH` 中排在真实命令之前）生成可执行包装脚本。启动时会自动向后遍历 `$PATH` 找到真实二进制，只解出并注入 `<targets>`（同时剥离其余受管密钥），再 `exec` 替换为原进程——交互终端和 IDE、cron 等非交互环境都能生效：
 
 ```bash
-sec shim codex llm            # 生成 3 行包装脚本
+sec shim codex llm            # 在 ~/.local/bin 中为 codex 封装注入 llm 分组
 sec shim                      # 列出已有封装
 sec shim -d codex             # 删除封装
 ```
 
-若只在交互终端使用、不想在磁盘建包装文件，也可以直接用 `sec hook` 生成内存函数：
+若只在交互终端使用、不想在磁盘建包装文件，也可以用 `sec hook` 在 `~/.zshrc` / `~/.bashrc` 中生成同名的 shell 内存函数。调用时通过 `whence -p`（zsh）或 `type -P`（bash）定位真实命令，再经 `sec exec` 注入后拉起（当前机器未配置加密库时自动直连原命令）：
 
 ```bash
 eval "$(sec hook zsh -w codex:llm)"
@@ -146,7 +146,7 @@ eval "$(sec env llm)"
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |
 | `sec run <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
 | `sec exec <targets> -- <cmd...>` | 剥离无关受管密钥后直接 `execvpe` 透传 |
-| `sec shim [<tool> <targets> \| -d <tool>]` | 在 `~/.local/bin` 中列出、创建或删除 3 行 CLI 包装脚本 |
+| `sec shim [<tool> <targets> \| -d <tool>]` | 在 `~/.local/bin` 中创建、列出或删除 `$PATH` 包装脚本（自动注入后 `exec` 原命令） |
 | `sec env [--export \| --unset] [targets]` | 输出供 `eval "$(...)"` 使用的 `export`/`unset` 语句（裸命令仅限 `direnv` `.envrc`） |
 | `sec hook <zsh \| bash> [-w TOOL:TARGETS]` | 输出 shell 包装函数（`sec use`/`sec clear`）、Tab 补全与可选工具包装 |
 | `sec use <targets>` | 导出到当前 shell（需启用 `sec hook`） |

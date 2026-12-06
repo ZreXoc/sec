@@ -86,15 +86,15 @@ Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variab
 
 ### CLI Shims & Shell Wrappers
 
-Create a 3-line wrapper in `~/.local/bin` (placed ahead of system binaries in `$PATH`) so tools receive their scoped keys at launch, including from non-interactive runners:
+Wrap a CLI via `$PATH` by generating an executable shim in `~/.local/bin/<tool>` (placed ahead of the real binary). When invoked, the shim resolves the real binary further down `$PATH`, decrypts and injects only `<targets>` (scrubbing unrelated managed keys), and `exec`s into it — working in both interactive shells and non-interactive runners:
 
 ```bash
-sec shim codex llm            # create 3-line wrapper
+sec shim codex llm            # wrap codex in ~/.local/bin with llm keys
 sec shim                      # list shims
 sec shim -d codex             # remove shim
 ```
 
-Or generate pure in-memory wrapper functions in `~/.zshrc` / `~/.bashrc` with no extra files on disk (for interactive shells):
+Or wrap commands purely in memory as shell functions in `~/.zshrc` / `~/.bashrc` (no extra files on disk; interactive shells only). Each generated function resolves the real binary via `whence -p` (`zsh`) or `type -P` (`bash`) and dispatches through `sec exec` (falling back to the bare binary if no encrypted store is present):
 
 ```bash
 eval "$(sec hook zsh -w codex:llm)"
@@ -146,7 +146,7 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
 | `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
 | `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
-| `sec shim [<tool> <targets> \| -d <tool>]` | List, create, or remove 3-line CLI wrappers in `~/.local/bin` |
+| `sec shim [<tool> <targets> \| -d <tool>]` | Wrap CLIs in `~/.local/bin` so they `exec` the real binary with scoped keys |
 | `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
 | `sec hook <zsh \| bash> [-w TOOL:TARGETS]` | Print shell wrapper (`sec use`/`sec clear`), completions, and optional tool functions |
 | `sec use <targets>` | Export targets into current shell (requires `sec hook`) |
