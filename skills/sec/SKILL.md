@@ -63,6 +63,6 @@ Use `sec` to inspect available secret names, inject only the required credential
 - **Remove a key**: `sec unset <group> <KEY>`
 - **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
 - **Copy one value to clipboard**: `sec get -c [--ttl N] <KEY>` (clears after `N` seconds if unchanged)
-- **Manage CLI wrapper shims**: `sec shim add <tool> <targets>`, `sec shim ls`, `sec shim rm <tool>`
-- **Temporary shell export**: add `eval "$(sec hook zsh)"` (or `bash`) to shell rc, then run `sec use <targets>` / `sec clear [targets]`; or run `sec shell <targets>` for a disposable subshell
+- **Manage CLI wrapper shims**: `sec shim <tool> <targets>`, `sec shim`, `sec shim -d <tool>`
+- **Temporary shell export & zero-file wrappers**: add `eval "$(sec hook zsh [-w TOOL:TARGETS])"` (or `bash`) to shell rc, then run `sec use <targets>` / `sec clear [targets]`; or run `sec shell <targets>` for a disposable subshell
 - **Directory-scoped `direnv`**: put `eval "$(sec env <group|KEY>)"` inside `.envrc`, then run `direnv allow`

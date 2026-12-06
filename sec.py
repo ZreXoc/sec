@@ -32,9 +32,13 @@ KEY_RE = re.compile(
 VALID_GROUP_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_TOOL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+VALID_FUNC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+VALID_WRAP_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 AGE_PUB_RE = re.compile(r"^#\s*public key:\s*(age1[0-9a-z]+)\s*$", re.MULTILINE)
 IMPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
-SHIM_MARKER_RE = re.compile(r"^#\s*Managed by sec shim \(target=([^)\r\n]+)\)", re.MULTILINE)
+SHIM_MARKER_RE = re.compile(
+    r"^#\s*(?:sec-shim:\s*|Managed by sec shim \(target=)([^)\r\n]+)", re.MULTILINE
+)
 
 
 def get_sec_file() -> pathlib.Path:
@@ -857,7 +861,25 @@ def cmd_env(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_wrap_specs(raw_wraps: list[str]) -> list[tuple[str, str]]:
+    parsed: list[tuple[str, str]] = []
+    for item in raw_wraps:
+        if ":" not in item:
+            die(f"invalid --wrap value {item!r} (expected TOOL:TARGETS)", code=2)
+        tool, targets = item.split(":", 1)
+        tool = tool.strip()
+        targets = targets.strip()
+        if not VALID_FUNC_RE.match(tool) or tool == "sec":
+            die(f"invalid wrapper function name: {tool!r}", code=2)
+        tokens = [t.strip() for t in targets.split(",")]
+        if not targets or any(not t or not VALID_WRAP_TARGET_RE.match(t) for t in tokens):
+            die(f"invalid wrapper targets in {item!r}", code=2)
+        parsed.append((tool, ",".join(tokens)))
+    return parsed
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
+    wraps = parse_wrap_specs(args.wrap)
     print(
         """sec() {
   local _sec_sub="${1:-}"
@@ -879,6 +901,24 @@ def cmd_hook(args: argparse.Namespace) -> int:
   esac
 }"""
     )
+    lookup_cmd = "whence -p" if args.shell == "zsh" else "type -P"
+    for tool, targets in wraps:
+        q_tool = shlex.quote(tool)
+        q_targets = shlex.quote(targets)
+        print(
+            f"""
+{tool}() {{
+  local _sec_bin _sec_file _sec_key
+  _sec_bin="$({lookup_cmd} {q_tool})" || {{ printf '%s: command not found\\n' {q_tool} >&2; return 127; }}
+  _sec_file="${{SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}}"
+  _sec_key="${{SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}}"
+  if [ -r "$_sec_file" ] && {{ [ -n "${{SOPS_AGE_KEY:-}}" ] || [ -r "$_sec_key" ]; }}; then
+    command sec exec {q_targets} -- "$_sec_bin" "$@"
+  else
+    "$_sec_bin" "$@"
+  fi
+}}"""
+        )
     if args.shell == "zsh":
         print(
             r"""
@@ -908,11 +948,7 @@ _sec() {
   fi
   case "${words[2]}" in
     shim)
-      if (( CURRENT == 3 )); then
-        compadd add ls rm
-        return
-      fi
-      if (( CURRENT >= 5 )) && [[ "${words[3]}" == "add" ]]; then
+      if (( CURRENT >= 4 )) && [[ "${words[3]}" != -* ]]; then
         targets=(${(f)"$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"})
         compadd -a targets
       fi
@@ -940,11 +976,7 @@ _sec_complete() {
   fi
   case "$subcmd" in
     shim)
-      if [ "$COMP_CWORD" -eq 2 ]; then
-        COMPREPLY=( $(compgen -W "add ls rm" -- "$cur") )
-        return 0
-      fi
-      if [ "$COMP_CWORD" -ge 4 ] && [ "${COMP_WORDS[2]:-}" = "add" ]; then
+      if [ "$COMP_CWORD" -ge 3 ] && [[ "${COMP_WORDS[2]:-}" != -* ]]; then
         targets="$(command sec ls --no-decrypt 2>/dev/null | sed -n -e 's/^\[\([^]]*\)\]$/\1/p' -e 's/^[[:space:]]\+\([A-Za-z_][A-Za-z0-9_]*\).*/\1/p')"
         COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
       fi
@@ -996,66 +1028,70 @@ def read_shim_target(path: pathlib.Path) -> str | None:
     return m.group(1) if m else None
 
 
-def render_shim_script(tool: str, target_spec: str) -> str:
+def render_shim_script(target_spec: str) -> str:
     return (
-        "#!/usr/bin/env bash\n"
-        f"# Managed by sec shim (target={target_spec})\n"
-        "set -euo pipefail\n\n"
-        f"TOOL_NAME={shlex.quote(tool)}\n"
-        f"SEC_TARGET={shlex.quote(target_spec)}\n\n"
-        "resolve_path() {\n"
-        '  local target="$1"\n'
-        "  if command -v realpath >/dev/null 2>&1; then\n"
-        '    realpath "$target"\n'
-        "  elif command -v python3 >/dev/null 2>&1; then\n"
-        "    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' \"$target\"\n"
-        "  else\n"
-        '    printf \'%s\\n\' "$target"\n'
-        "  fi\n"
-        "}\n\n"
-        'self_real="$(resolve_path "$0")"\n'
-        'self_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"\n'
-        'real_bin=""\n\n'
-        'IFS=: read -r -a path_dirs <<< "${PATH:-}"\n'
-        'for dir in "${path_dirs[@]}"; do\n'
-        '  [ -n "$dir" ] || dir="."\n'
-        '  cand="$dir/$TOOL_NAME"\n'
-        '  if [ -x "$cand" ] && [ ! -d "$cand" ]; then\n'
-        '    cand_real="$(resolve_path "$cand")"\n'
-        '    if [ "$cand_real" != "$self_real" ]; then\n'
-        '      real_bin="$cand"\n'
-        "      break\n"
-        "    fi\n"
-        "  fi\n"
-        "done\n\n"
-        'if [ -z "$real_bin" ]; then\n'
-        '  printf \'%s: underlying binary not found in PATH\\n\' "$TOOL_NAME" >&2\n'
-        "  exit 127\n"
-        "fi\n\n"
-        'sec_bin="$(command -v sec 2>/dev/null || true)"\n'
-        'if [ -z "$sec_bin" ] && [ -x "$self_dir/sec" ]; then\n'
-        '  sec_bin="$self_dir/sec"\n'
-        "fi\n\n"
-        'sec_file="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"\n'
-        'age_key_file="${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}"\n\n'
-        'if [ -n "$sec_bin" ] && [ -r "$sec_file" ] && { [ -n "${SOPS_AGE_KEY:-}" ] || [ -r "$age_key_file" ]; }; then\n'
-        '  exec "$sec_bin" exec "$SEC_TARGET" -- "$real_bin" "$@"\n'
-        "fi\n\n"
-        'exec "$real_bin" "$@"\n'
+        "#!/bin/sh\n"
+        f"# sec-shim: {target_spec}\n"
+        f'exec sec _shim "$0" {shlex.quote(target_spec)} "$@"\n'
     )
 
 
-def cmd_shim_add(args: argparse.Namespace) -> int:
-    tool = args.tool
+def cmd_shim_exec(raw_args: list[str]) -> int:
+    if len(raw_args) < 2:
+        die("usage: sec _shim <self-path> <targets> [args...]", code=2)
+
+    self_path, target_spec, *tool_args = raw_args
+    tool_name = pathlib.Path(self_path).name
+    if os.path.sep not in self_path and (os.altsep is None or os.altsep not in self_path):
+        resolved_self = shutil.which(self_path) or self_path
+    else:
+        resolved_self = self_path
+    self_real = os.path.realpath(resolved_self)
+
+    real_bin: str | None = None
+    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+        d = raw_dir or "."
+        cand = os.path.join(d, tool_name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            if os.path.realpath(cand) != self_real:
+                real_bin = cand
+                break
+
+    if not real_bin:
+        die(f"{tool_name}: underlying binary not found in PATH", code=127)
+
+    sec_file = get_sec_file()
+    has_age = "SOPS_AGE_KEY" in os.environ or get_age_key_file().exists()
+    if sec_file.is_file() and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
+        groups, flat = decrypt_all(sec_file)
+        selected = resolve_targets(target_spec, groups, flat)
+        child_env = build_scoped_env(flat, selected)
+        try:
+            os.execvpe(real_bin, [real_bin, *tool_args], child_env)
+        except FileNotFoundError:
+            die(f"command not found: {real_bin}", code=127)
+        except PermissionError:
+            die(f"permission denied: {real_bin}", code=126)
+
+    try:
+        os.execv(real_bin, [real_bin, *tool_args])
+    except FileNotFoundError:
+        die(f"command not found: {real_bin}", code=127)
+    except PermissionError:
+        die(f"permission denied: {real_bin}", code=126)
+    return 0
+
+
+def shim_add(tool: str, targets: list[str], raw_bin_dir: str, force: bool) -> int:
     if not VALID_TOOL_RE.match(tool) or tool == "sec":
         die(f"invalid shim tool name: {tool!r}")
 
-    spec = ",".join(args.targets)
+    spec = ",".join(targets)
     sec_file = get_sec_file()
     meta = parse_yaml_meta(sec_file)
     resolve_meta_keys(spec, meta)
 
-    bin_dir = pathlib.Path(args.bin_dir).expanduser()
+    bin_dir = pathlib.Path(raw_bin_dir).expanduser()
     bin_dir.mkdir(parents=True, exist_ok=True)
     target_path = bin_dir / tool
 
@@ -1063,19 +1099,30 @@ def cmd_shim_add(args: argparse.Namespace) -> int:
         die(f"refusing to overwrite directory at {target_path}")
     if target_path.exists() or target_path.is_symlink():
         existing_target = read_shim_target(target_path)
-        if existing_target is None and not args.force:
+        if existing_target is None and not force:
             die(f"refusing to overwrite existing file {target_path} (pass --force to replace)")
         if target_path.is_symlink():
             target_path.unlink()
 
-    target_path.write_text(render_shim_script(tool, spec), encoding="utf-8")
+    tmp_shim: pathlib.Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{tool}.", dir=bin_dir)
+        tmp_shim = pathlib.Path(tmp_name)
+        os.fchmod(fd, 0o755)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(render_shim_script(spec))
+        os.replace(tmp_shim, target_path)
+        tmp_shim = None
+    finally:
+        if tmp_shim is not None and tmp_shim.exists():
+            tmp_shim.unlink()
     os.chmod(target_path, 0o755)
     print(f"Installed shim: {target_path} -> {spec}")
     return 0
 
 
-def cmd_shim_ls(args: argparse.Namespace) -> int:
-    bin_dir = pathlib.Path(args.bin_dir).expanduser()
+def shim_ls(raw_bin_dir: str) -> int:
+    bin_dir = pathlib.Path(raw_bin_dir).expanduser()
     if not bin_dir.is_dir():
         print(f"No shims found in {bin_dir}.")
         return 0
@@ -1096,12 +1143,11 @@ def cmd_shim_ls(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_shim_rm(args: argparse.Namespace) -> int:
-    tool = args.tool
+def shim_rm(tool: str, raw_bin_dir: str) -> int:
     if not VALID_TOOL_RE.match(tool):
         die(f"invalid shim tool name: {tool!r}")
 
-    target_path = pathlib.Path(args.bin_dir).expanduser() / tool
+    target_path = pathlib.Path(raw_bin_dir).expanduser() / tool
     if not target_path.exists() and not target_path.is_symlink():
         die(f"shim not found: {target_path}")
     if read_shim_target(target_path) is None:
@@ -1110,6 +1156,18 @@ def cmd_shim_rm(args: argparse.Namespace) -> int:
     target_path.unlink()
     print(f"Removed shim: {target_path}")
     return 0
+
+
+def cmd_shim(args: argparse.Namespace) -> int:
+    if args.remove:
+        if args.tool or args.targets:
+            die("cannot combine -d/--rm with positional arguments", code=2)
+        return shim_rm(args.remove, args.bin_dir)
+    if args.tool is None:
+        return shim_ls(args.bin_dir)
+    if not args.targets:
+        die("missing targets (expected: sec shim <tool> <targets...>)", code=2)
+    return shim_add(args.tool, args.targets, args.bin_dir, args.force)
 
 
 def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
@@ -1399,8 +1457,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_env.add_argument("targets", nargs="*", help="Comma-separated groups, keys, group.KEY, or 'all'")
     p_env.set_defaults(func=cmd_env)
 
-    p_hook = sub.add_parser("hook", help="Print shell wrapper enabling 'sec use' and 'sec clear'")
+    p_hook = sub.add_parser("hook", help="Print shell wrapper, completions, and optional tool functions")
     p_hook.add_argument("shell", choices=["zsh", "bash"], help="Target shell")
+    p_hook.add_argument(
+        "-w",
+        "--wrap",
+        action="append",
+        default=[],
+        metavar="TOOL:TARGETS",
+        help="Generate a shell wrapper function for TOOL injecting TARGETS (repeatable)",
+    )
     p_hook.set_defaults(func=cmd_hook)
 
     p_use = sub.add_parser("use", help="Export targets into current shell (requires 'eval \"$(sec hook <shell>)\"')")
@@ -1415,25 +1481,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_shell.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
     p_shell.set_defaults(func=cmd_shell)
 
-    p_shim = sub.add_parser("shim", help="Generate and manage transparent CLI wrapper shims")
-    shim_sub = p_shim.add_subparsers(dest="shim_cmd", required=True)
-    default_bin = str(default_shim_bin_dir())
-
-    p_shim_add = shim_sub.add_parser("add", help="Create or update a CLI wrapper shim")
-    p_shim_add.add_argument("tool", help="CLI executable name (e.g. codex, mycli)")
-    p_shim_add.add_argument("targets", nargs="+", help="Groups, keys, group.KEY, or 'all'")
-    p_shim_add.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
-    p_shim_add.add_argument("--force", action="store_true", help="Overwrite an existing non-shim file")
-    p_shim_add.set_defaults(func=cmd_shim_add)
-
-    p_shim_ls = shim_sub.add_parser("ls", aliases=["list"], help="List shims managed by sec")
-    p_shim_ls.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
-    p_shim_ls.set_defaults(func=cmd_shim_ls)
-
-    p_shim_rm = shim_sub.add_parser("rm", help="Remove a shim created by sec")
-    p_shim_rm.add_argument("tool", help="Shim executable name to remove")
-    p_shim_rm.add_argument("--bin-dir", default=default_bin, help="Target shim directory")
-    p_shim_rm.set_defaults(func=cmd_shim_rm)
+    p_shim = sub.add_parser("shim", help="List, create, or remove 3-line CLI wrapper shims")
+    p_shim.add_argument("tool", nargs="?", help="CLI executable name (omit to list shims)")
+    p_shim.add_argument("targets", nargs="*", help="Groups, keys, group.KEY, or 'all'")
+    p_shim.add_argument("-d", "--rm", dest="remove", metavar="TOOL", help="Remove a shim created by sec")
+    p_shim.add_argument("--bin-dir", default=str(default_shim_bin_dir()), help="Target shim directory")
+    p_shim.add_argument("--force", action="store_true", help="Overwrite an existing non-shim file")
+    p_shim.set_defaults(func=cmd_shim)
 
     p_import = sub.add_parser("import", help="Import KEY=VALUE entries from a dotenv or shell file")
     p_import.add_argument("group", help="Target group name")
@@ -1450,8 +1504,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "_shim":
+        return cmd_shim_exec(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     return args.func(args)
 
 

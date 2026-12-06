@@ -19,7 +19,7 @@ $ sec ls
 $ sec run ops -- sh -c 'echo "token=$DEPLOY_TOKEN"'
 token=[REDACTED:DEPLOY_TOKEN]
 
-$ sec shim add codex llm      # codex loads `llm` at launch; no shell restart on rotation
+$ sec shim codex llm          # codex loads `llm` at launch; no shell restart on rotation
 $ sec use ops && sec clear    # temporary export into current shell, then unset
 ```
 
@@ -84,14 +84,20 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variable expansion happens in the child process after `sec run` injects the secret.
 
-### CLI Shims
+### CLI Shims & Shell Wrappers
 
-Create transparent wrappers in `~/.local/bin` (placed ahead of system binaries in `$PATH`) so tools receive their scoped keys at launch without global exports or shell restarts:
+Create a 3-line wrapper in `~/.local/bin` (placed ahead of system binaries in `$PATH`) so tools receive their scoped keys at launch, including from non-interactive runners:
 
 ```bash
-sec shim add codex llm
-sec shim ls
-sec shim rm codex
+sec shim codex llm            # create 3-line wrapper
+sec shim                      # list shims
+sec shim -d codex             # remove shim
+```
+
+Or generate pure in-memory wrapper functions in `~/.zshrc` / `~/.bashrc` with no extra files on disk (for interactive shells):
+
+```bash
+eval "$(sec hook zsh -w codex:llm)"
 ```
 
 ### Temporary Shell Export
@@ -140,9 +146,9 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
 | `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
 | `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
-| `sec shim <add \| ls \| rm> ...` | Generate and manage transparent CLI wrappers in `~/.local/bin` |
+| `sec shim [<tool> <targets> \| -d <tool>]` | List, create, or remove 3-line CLI wrappers in `~/.local/bin` |
 | `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
-| `sec hook <zsh \| bash>` | Print shell wrapper (`sec use`/`sec clear`) and tab completions |
+| `sec hook <zsh \| bash> [-w TOOL:TARGETS]` | Print shell wrapper (`sec use`/`sec clear`), completions, and optional tool functions |
 | `sec use <targets>` | Export targets into current shell (requires `sec hook`) |
 | `sec clear [targets]` | Unset targets from current shell (requires `sec hook`) |
 | `sec shell <targets>` | Spawn a subshell with selected keys injected (`SEC_SHELL` set) |

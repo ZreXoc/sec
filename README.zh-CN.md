@@ -19,7 +19,7 @@ $ sec ls
 $ sec run ops -- sh -c 'echo "token=$DEPLOY_TOKEN"'
 token=[REDACTED:DEPLOY_TOKEN]
 
-$ sec shim add codex llm      # codex 启动时动态注入 llm 组，改密钥无需重启 shell
+$ sec shim codex llm          # codex 启动时动态注入 llm 组，改密钥无需重启 shell
 $ sec use ops && sec clear    # 临时导出到当前 shell 并一键清除
 ```
 
@@ -84,14 +84,20 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 命令内引用 `$VAR` 时需放在单引号 `sh -c '...'` 中，让变量在 `sec run` 注入后的子进程内展开。
 
-### 透明 CLI 封装（`sec shim`）
+### CLI 封装与 Shell 自动包装
 
-在 `$PATH` 靠前位置（如 `~/.local/bin`）为特定 CLI 生成封装，每次启动动态注入所需分组，新增或轮换密钥后无需重启 shell：
+在 `$PATH` 靠前位置（如 `~/.local/bin`）生成 3 行包装脚本，包括非交互调度器拉起时也会自动注入所需分组：
 
 ```bash
-sec shim add codex llm
-sec shim ls
-sec shim rm codex
+sec shim codex llm            # 生成 3 行包装脚本
+sec shim                      # 列出已有封装
+sec shim -d codex             # 删除封装
+```
+
+若只在交互终端使用、不想在磁盘建包装文件，也可以直接用 `sec hook` 生成内存函数：
+
+```bash
+eval "$(sec hook zsh -w codex:llm)"
 ```
 
 ### 临时导出到当前 Shell
@@ -140,9 +146,9 @@ eval "$(sec env llm)"
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |
 | `sec run <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
 | `sec exec <targets> -- <cmd...>` | 剥离无关受管密钥后直接 `execvpe` 透传 |
-| `sec shim <add \| ls \| rm> ...` | 在 `~/.local/bin` 中生成与管理透明 CLI 包装脚本 |
+| `sec shim [<tool> <targets> \| -d <tool>]` | 在 `~/.local/bin` 中列出、创建或删除 3 行 CLI 包装脚本 |
 | `sec env [--export \| --unset] [targets]` | 输出供 `eval "$(...)"` 使用的 `export`/`unset` 语句（裸命令仅限 `direnv` `.envrc`） |
-| `sec hook <zsh \| bash>` | 输出 shell 包装函数（`sec use`/`sec clear`）与 Tab 补全 |
+| `sec hook <zsh \| bash> [-w TOOL:TARGETS]` | 输出 shell 包装函数（`sec use`/`sec clear`）、Tab 补全与可选工具包装 |
 | `sec use <targets>` | 导出到当前 shell（需启用 `sec hook`） |
 | `sec clear [targets]` | 从当前 shell 清除已导出变量（需启用 `sec hook`） |
 | `sec shell <targets>` | 开启注入指定密钥的临时子 shell（设置 `SEC_SHELL`） |

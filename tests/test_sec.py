@@ -392,7 +392,7 @@ class SecCliTests(unittest.TestCase):
         real_tool = real_dir / "mytool"
         real_tool.write_text(
             "#!/usr/bin/env sh\n"
-            'printf "A=%s B=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}"\n',
+            'printf "A=%s B=%s ARGS=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}" "$*"\n',
             encoding="utf-8",
         )
         os.chmod(real_tool, 0o755)
@@ -401,11 +401,15 @@ class SecCliTests(unittest.TestCase):
         unmanaged.write_text("#!/usr/bin/env sh\necho unmanaged\n", encoding="utf-8")
         os.chmod(unmanaged, 0o755)
 
-        add_res = self.run_sec("shim", "add", "mytool", "svc_a", "--bin-dir", str(shim_dir))
+        add_res = self.run_sec("shim", "mytool", "svc_a", "--bin-dir", str(shim_dir))
         self.assertEqual(add_res.returncode, 0, add_res.stderr)
         self.assertIn("Installed shim:", add_res.stdout)
 
-        ls_res = self.run_sec("shim", "ls", "--bin-dir", str(shim_dir))
+        shim_text = (shim_dir / "mytool").read_text(encoding="utf-8")
+        self.assertEqual(len(shim_text.splitlines()), 3)
+        self.assertIn("# sec-shim: svc_a", shim_text)
+
+        ls_res = self.run_sec("shim", "--bin-dir", str(shim_dir))
         self.assertEqual(ls_res.returncode, 0, ls_res.stderr)
         self.assertIn("mytool", ls_res.stdout)
         self.assertIn("svc_a", ls_res.stdout)
@@ -416,29 +420,41 @@ class SecCliTests(unittest.TestCase):
             [str(shim_dir), str(SEC_BIN.parent), str(real_dir), shim_env.get("PATH", "")]
         )
         run_tool = subprocess.run(
-            [str(shim_dir / "mytool")],
+            [str(shim_dir / "mytool"), "--help", "-v"],
             env=shim_env,
             capture_output=True,
             text=True,
         )
         self.assertEqual(run_tool.returncode, 0, run_tool.stderr)
-        self.assertEqual(run_tool.stdout.strip(), f"A={tok_a} B=")
+        self.assertEqual(run_tool.stdout.strip(), f"A={tok_a} B= ARGS=--help -v")
+
+        # Graceful fallback when SEC_FILE is missing
+        fallback_env = shim_env.copy()
+        fallback_env["SEC_FILE"] = str(self.root / "missing.sops.yaml")
+        run_fallback = subprocess.run(
+            [str(shim_dir / "mytool"), "--plain"],
+            env=fallback_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run_fallback.returncode, 0, run_fallback.stderr)
+        self.assertEqual(run_fallback.stdout.strip(), f"A= B={tok_b} ARGS=--plain")
 
         # Refuse to overwrite or remove unmanaged files without --force
         self.assertNotEqual(
-            self.run_sec("shim", "add", "other", "svc_a", "--bin-dir", str(shim_dir)).returncode,
+            self.run_sec("shim", "other", "svc_a", "--bin-dir", str(shim_dir)).returncode,
             0,
         )
         self.assertNotEqual(
-            self.run_sec("shim", "rm", "other", "--bin-dir", str(shim_dir)).returncode,
+            self.run_sec("shim", "-d", "other", "--bin-dir", str(shim_dir)).returncode,
             0,
         )
         self.assertTrue(unmanaged.exists())
 
-        rm_res = self.run_sec("shim", "rm", "mytool", "--bin-dir", str(shim_dir))
+        rm_res = self.run_sec("shim", "-d", "mytool", "--bin-dir", str(shim_dir))
         self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
         self.assertFalse((shim_dir / "mytool").exists())
-        ls_empty = self.run_sec("shim", "ls", "--bin-dir", str(shim_dir))
+        ls_empty = self.run_sec("shim", "--bin-dir", str(shim_dir))
         self.assertIn("No shims found", ls_empty.stdout)
 
     def test_import_from_dotenv_filters_dry_run_and_overwrite(self) -> None:
@@ -597,6 +613,44 @@ class SecCliTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), "COMP_OK")
+
+    def test_hook_wrap_functions_in_zsh_and_bash(self) -> None:
+        self.init_store()
+        tok_a = "wrap-secret-alpha-111"
+        tok_b = "wrap-secret-beta-222"
+        self.assertEqual(self.run_sec("set", "svc_a", "TOKEN_A", stdin_text=tok_a + "\n").returncode, 0)
+        self.assertEqual(self.run_sec("set", "svc_b", "TOKEN_B", stdin_text=tok_b + "\n").returncode, 0)
+
+        real_dir = self.root / "wrap-real"
+        real_dir.mkdir()
+        real_tool = real_dir / "mytool"
+        real_tool.write_text(
+            "#!/usr/bin/env sh\n"
+            'printf "A=%s B=%s ARGS=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}" "$*"\n',
+            encoding="utf-8",
+        )
+        os.chmod(real_tool, 0o755)
+
+        env = self.base_env.copy()
+        env["TOKEN_B"] = tok_b
+        env["PATH"] = os.pathsep.join([str(SEC_BIN.parent), str(real_dir), env.get("PATH", "")])
+
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            script = (
+                f'eval "$(command sec hook {shell_name} -w mytool:svc_a)"\n'
+                'mytool --help -x\n'
+            )
+            proc = subprocess.run(
+                [shell_path, "-u", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), f"A={tok_a} B= ARGS=--help -x")
 
 
 if __name__ == "__main__":
