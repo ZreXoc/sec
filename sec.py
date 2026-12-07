@@ -47,10 +47,19 @@ import sys
 
 DEFAULT_SEC_FILE_STR = "~/.config/secrets/env.sops.yaml"
 DEFAULT_AGE_KEY_FILE_STR = "~/.config/sops/age/keys.txt"
+EXPIRES_SECTION = "_sec_expires"
+RESERVED_GROUPS = frozenset({"sops", EXPIRES_SECTION})
 
 GROUP_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:\{\}\s*)?(?:#.*)?$")
 KEY_RE = re.compile(
     r'^\s{2,}(?:"([A-Za-z_][A-Za-z0-9_]*)"|\'([A-Za-z_][A-Za-z0-9_]*)\'|([A-Za-z_][A-Za-z0-9_]*)):\s'
+)
+EXPIRES_LINE_RE = re.compile(
+    r'^\s{2,}(?:"([A-Za-z_][A-Za-z0-9_]*)"|\'([A-Za-z_][A-Za-z0-9_]*)\'|([A-Za-z_][A-Za-z0-9_]*)):\s*(.+?)\s*$'
+)
+DURATION_TOKEN_RE = re.compile(
+    r"(\d+)\s*(weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)",
+    re.IGNORECASE,
 )
 VALID_GROUP_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -143,9 +152,130 @@ def generate_age_keypair(age_key_file: pathlib.Path) -> None:
     os.chmod(age_key_file, 0o600)
 
 
-def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
-    """Extract group names, key names, and non-ENC comments from YAML text (ignores values)."""
+def parse_iso_utc(raw: str):
+    from datetime import datetime, timezone
+
+    s = raw.strip()
+    if not s:
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_expires_spec(raw: str) -> str | None:
+    from datetime import datetime, timedelta, timezone
+
+    s = raw.strip()
+    if not s or s.lower() in ("none", "never"):
+        return None
+
+    pos = 0
+    total_secs = 0
+    matched_any = False
+    for m in DURATION_TOKEN_RE.finditer(s):
+        if s[pos : m.start()].strip():
+            matched_any = False
+            break
+        matched_any = True
+        num = int(m.group(1))
+        unit = m.group(2).lower()
+        if unit.startswith("w"):
+            total_secs += num * 604800
+        elif unit.startswith("d"):
+            total_secs += num * 86400
+        elif unit.startswith("h"):
+            total_secs += num * 3600
+        elif unit.startswith("m"):
+            total_secs += num * 60
+        else:
+            total_secs += num
+        pos = m.end()
+
+    if matched_any and not s[pos:].strip():
+        if total_secs <= 0:
+            die(f"expiration duration must be greater than zero: {raw!r}", code=2)
+        dt_utc = datetime.now(timezone.utc) + timedelta(seconds=total_secs)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            dt_day = datetime.strptime(s, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        except ValueError:
+            die(f"invalid expiration date: {raw!r}", code=2)
+        local_tz = datetime.now().astimezone().tzinfo
+        return dt_day.replace(tzinfo=local_tz).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    dt_parsed = parse_iso_utc(s)
+    if dt_parsed is None:
+        die(
+            f"invalid expiration specification: {raw!r} "
+            "(expected duration like 12h/11h59min/7d, date YYYY-MM-DD, ISO timestamp, or 'never')",
+            code=2,
+        )
+    return dt_parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_expiry_tag(exp_iso: str, now_utc) -> tuple[str, bool]:
+    dt = parse_iso_utc(exp_iso)
+    if dt is None:
+        return "(invalid-expiry)", True
+    rem = int((dt - now_utc).total_seconds())
+    if rem <= 0:
+        return "(expired)", True
+    if rem < 60:
+        return f"({rem}s)", False
+    if rem < 3600:
+        return f"({rem // 60}min)", False
+    if rem < 86400:
+        hours, mins = rem // 3600, (rem % 3600) // 60
+        return (f"({hours}h{mins}min)" if mins > 0 else f"({hours}h)"), False
+    days, hours = rem // 86400, (rem % 86400) // 3600
+    return (f"({days}d{hours}h)" if hours > 0 else f"({days}d)"), False
+
+
+def is_expired_iso(exp_iso: str, now_utc) -> bool:
+    dt = parse_iso_utc(exp_iso)
+    return dt is None or dt <= now_utc
+
+
+def filter_expired_selected(
+    selected: dict[str, str],
+    expires: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    if not expires or not selected or not any(k in expires for k in selected):
+        return selected, []
+
+    from datetime import datetime, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    active: dict[str, str] = {}
+    skipped: list[str] = []
+    for k, v in selected.items():
+        if k in expires and is_expired_iso(expires[k], now_utc):
+            skipped.append(k)
+        else:
+            active[k] = v
+    if skipped:
+        print(
+            f"sec: warning: skipping expired key(s): {', '.join(skipped)}",
+            file=sys.stderr,
+        )
+    return active, skipped
+
+
+def parse_yaml_meta_and_expires_text(
+    text: str,
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, str]]:
+    """Extract group metadata (excluding reserved sections) and plaintext expiry timestamps."""
     meta: dict[str, list[tuple[str, str]]] = {}
+    expires: dict[str, str] = {}
     current_group: str | None = None
     pending_comments: list[str] = []
 
@@ -160,6 +290,7 @@ def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
             comment_text = stripped.lstrip("#").strip()
             if (
                 current_group is not None
+                and current_group != EXPIRES_SECTION
                 and comment_text
                 and not comment_text.startswith("ENC[")
             ):
@@ -173,13 +304,28 @@ def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
                 current_group = m_grp.group(1)
                 if current_group == "sops":
                     break
-                meta.setdefault(current_group, [])
+                if current_group != EXPIRES_SECTION:
+                    meta.setdefault(current_group, [])
             else:
                 current_group = None
             pending_comments.clear()
             continue
 
-        # Indented key inside current group
+        # Indented key inside reserved expiration section or user group
+        if current_group == EXPIRES_SECTION:
+            m_exp = EXPIRES_LINE_RE.match(raw_line)
+            if m_exp:
+                exp_key = m_exp.group(1) or m_exp.group(2) or m_exp.group(3)
+                exp_val = m_exp.group(4).strip()
+                if len(exp_val) >= 2 and (
+                    (exp_val[0] == '"' and exp_val[-1] == '"')
+                    or (exp_val[0] == "'" and exp_val[-1] == "'")
+                ):
+                    exp_val = exp_val[1:-1]
+                if exp_val and not exp_val.startswith("ENC["):
+                    expires[exp_key] = exp_val
+            continue
+
         if current_group is not None:
             m_key = KEY_RE.match(raw_line)
             if m_key:
@@ -188,7 +334,12 @@ def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
                 meta[current_group].append((key, desc))
                 pending_comments.clear()
 
-    return meta
+    return meta, expires
+
+
+def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
+    """Extract group names, key names, and non-ENC comments from YAML text (ignores values)."""
+    return parse_yaml_meta_and_expires_text(text)[0]
 
 
 def parse_yaml_meta(path: pathlib.Path) -> dict[str, list[tuple[str, str]]]:
@@ -198,9 +349,31 @@ def parse_yaml_meta(path: pathlib.Path) -> dict[str, list[tuple[str, str]]]:
     return parse_yaml_meta_text(path.read_text(encoding="utf-8"))
 
 
+def parse_raw_expiry_keys(sec_file: pathlib.Path) -> set[str]:
+    """Return key names currently listed under `_sec_expires` without decrypting values."""
+    keys: set[str] = set()
+    in_expires = False
+    for raw_line in sec_file.read_text(encoding="utf-8").splitlines():
+        if raw_line.rstrip() == "sops:":
+            break
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            m_grp = GROUP_RE.match(raw_line)
+            in_expires = bool(m_grp and m_grp.group(1) == EXPIRES_SECTION)
+            continue
+        if in_expires:
+            m_key = KEY_RE.match(raw_line)
+            if m_key:
+                key = m_key.group(1) or m_key.group(2) or m_key.group(3)
+                keys.add(key)
+    return keys
+
+
 def decrypt_all(
     sec_file: os.PathLike[str] | str,
-) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, str]]]:
+) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, str]], dict[str, str]]:
     import json
     import shutil
     import subprocess
@@ -230,9 +403,17 @@ def decrypt_all(
 
     groups: dict[str, dict[str, str]] = {}
     flat: dict[str, tuple[str, str]] = {}
+    expires: dict[str, str] = {}
+
+    if EXPIRES_SECTION in raw_data:
+        raw_exp = raw_data[EXPIRES_SECTION]
+        if not isinstance(raw_exp, dict):
+            die(f"reserved section '{EXPIRES_SECTION}' must map key names to timestamps")
+        for ek, ev in raw_exp.items():
+            expires[str(ek)] = "" if ev is None else str(ev)
 
     for group, mapping in raw_data.items():
-        if group == "sops":
+        if group in RESERVED_GROUPS:
             continue
         if not isinstance(mapping, dict):
             die(f"group '{group}' must map to key/value pairs")
@@ -247,7 +428,7 @@ def decrypt_all(
             flat[key] = (group, val)
         groups[group] = gmap
 
-    return groups, flat
+    return groups, flat, expires
 
 
 def resolve_targets(
@@ -395,6 +576,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
         die(f"secrets file not found: {sec_file}")
 
     meta: dict[str, list[tuple[str, str]]] | None = None
+    expires: dict[str, str] = {}
     if (
         not args.no_decrypt
         and shutil.which("sops")
@@ -407,7 +589,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
             text=True,
         )
         if proc.returncode == 0:
-            meta = parse_yaml_meta_text(proc.stdout)
+            meta, expires = parse_yaml_meta_and_expires_text(proc.stdout)
 
     if meta is None:
         meta = parse_yaml_meta(sec_file)
@@ -417,14 +599,24 @@ def cmd_ls(args: argparse.Namespace) -> int:
             die(f"unknown group: {args.group}")
         meta = {args.group: meta[args.group]}
 
+    now_utc = None
+    if expires:
+        from datetime import datetime, timezone
+
+        now_utc = datetime.now(timezone.utc)
+
     if args.json:
-        payload = {
-            "file": str(sec_file),
-            "groups": {
-                grp: [{"key": k, "description": desc} for k, desc in items]
-                for grp, items in meta.items()
-            },
-        }
+        groups_payload: dict[str, list[dict[str, object]]] = {}
+        for grp, items in meta.items():
+            grp_entries: list[dict[str, object]] = []
+            for k, desc in items:
+                entry: dict[str, object] = {"key": k, "description": desc}
+                if k in expires and now_utc is not None:
+                    entry["expires_at"] = expires[k]
+                    entry["expired"] = is_expired_iso(expires[k], now_utc)
+                grp_entries.append(entry)
+            groups_payload[grp] = grp_entries
+        payload = {"file": str(sec_file), "groups": groups_payload}
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
@@ -436,8 +628,22 @@ def cmd_ls(args: argparse.Namespace) -> int:
             print("  (empty)")
             continue
         width = max(len(k) for k, _ in items)
+        tags: dict[str, str] = {}
+        if now_utc is not None:
+            for k, _ in items:
+                if k in expires:
+                    tags[k] = format_expiry_tag(expires[k], now_utc)[0]
+        tag_width = max((len(t) for t in tags.values()), default=0)
         for k, desc in items:
-            if desc:
+            tag = tags.get(k, "")
+            if tag_width > 0:
+                if desc:
+                    print(f"  {k:<{width}}  {tag:<{tag_width}}  # {desc}")
+                elif tag:
+                    print(f"  {k:<{width}}  {tag}")
+                else:
+                    print(f"  {k}")
+            elif desc:
                 print(f"  {k:<{width}}  # {desc}")
             else:
                 print(f"  {k}")
@@ -552,6 +758,79 @@ def set_yaml_key_comment(
         die(f"failed to update comment for {group}.{key}: {err}")
 
 
+def set_key_expiry(sec_file: pathlib.Path, key: str, iso_utc: str) -> None:
+    import json
+    import subprocess
+
+    expiry_keys = parse_raw_expiry_keys(sec_file)
+    if expiry_keys:
+        index_expr = f"[{json.dumps(EXPIRES_SECTION)}][{json.dumps(key)}]"
+        stdin_payload = json.dumps(iso_utc)
+    else:
+        index_expr = f"[{json.dumps(EXPIRES_SECTION)}]"
+        stdin_payload = json.dumps({key: iso_utc})
+
+    proc = subprocess.run(
+        ["sops", "set", "--value-stdin", str(sec_file), index_expr],
+        input=stdin_payload,
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+        die(f"failed to set expiration for {key}: {err}")
+
+
+def clear_key_expiry(sec_file: pathlib.Path, key: str) -> bool:
+    import json
+    import subprocess
+
+    expiry_keys = parse_raw_expiry_keys(sec_file)
+    if key not in expiry_keys:
+        return False
+
+    if len(expiry_keys) == 1:
+        index_expr = f"[{json.dumps(EXPIRES_SECTION)}]"
+    else:
+        index_expr = f"[{json.dumps(EXPIRES_SECTION)}][{json.dumps(key)}]"
+
+    proc = subprocess.run(
+        ["sops", "unset", str(sec_file), index_expr],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
+        die(f"failed to clear expiration for {key}: {err}")
+    return True
+
+
+def warn_if_rotated_key_expired(sec_file: pathlib.Path, group: str, key: str) -> None:
+    import json
+    import subprocess
+
+    if key not in parse_raw_expiry_keys(sec_file):
+        return
+    extract_expr = f"[{json.dumps(EXPIRES_SECTION)}][{json.dumps(key)}]"
+    proc = subprocess.run(
+        ["sops", "--decrypt", "--extract", extract_expr, str(sec_file)],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return
+    from datetime import datetime, timezone
+
+    if is_expired_iso(proc.stdout.strip(), datetime.now(timezone.utc)):
+        print(
+            f"sec: warning: {group}.{key} is expired (pass -e <duration> to renew or -e never to clear)",
+            file=sys.stderr,
+        )
+
+
 def cmd_set(args: argparse.Namespace) -> int:
     import getpass
     import json
@@ -562,13 +841,21 @@ def cmd_set(args: argparse.Namespace) -> int:
     group = args.group
     key = args.key
     message = args.message
+    expires_arg = args.expires
 
     if not VALID_GROUP_RE.match(group):
         die(f"invalid group name: {group!r}")
+    if group in RESERVED_GROUPS:
+        die(f"reserved group name: {group!r}")
     if not VALID_KEY_RE.match(key):
         die(f"invalid key name: {key!r}")
     if message is not None and "\x00" in message:
         die("comment must not contain NUL bytes", code=2)
+
+    parsed_expiry: str | None = None
+    if expires_arg is not None:
+        parsed_expiry = parse_expires_spec(expires_arg)
+
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
     if not sec_file.exists():
@@ -576,11 +863,12 @@ def cmd_set(args: argparse.Namespace) -> int:
 
     meta = parse_yaml_meta(sec_file)
     key_exists = group in meta and any(k == key for k, _ in meta[group])
+    allow_keep = key_exists and (message is not None or expires_arg is not None)
 
     if sys.stdin.isatty():
         prompt = (
             f"Value for {group}.{key} (Enter to keep existing): "
-            if key_exists and message is not None
+            if allow_keep
             else f"Value for {group}.{key}: "
         )
         val = getpass.getpass(prompt)
@@ -588,11 +876,20 @@ def cmd_set(args: argparse.Namespace) -> int:
         val = sys.stdin.read().rstrip("\r\n")
 
     if not val:
-        if key_exists and message is not None:
-            set_yaml_key_comment(sec_file, group, key, message)
-            has_comment = any(ln.strip() for ln in message.splitlines())
-            action = "Updated" if has_comment else "Cleared"
-            print(f"{action} comment for {group}.{key}")
+        if allow_keep:
+            updates: list[str] = []
+            if message is not None:
+                set_yaml_key_comment(sec_file, group, key, message)
+                has_comment = any(ln.strip() for ln in message.splitlines())
+                updates.append(f"{'Updated' if has_comment else 'Cleared'} comment")
+            if expires_arg is not None:
+                if parsed_expiry is not None:
+                    set_key_expiry(sec_file, key, parsed_expiry)
+                    updates.append(f"Updated expiry ({parsed_expiry})")
+                else:
+                    clear_key_expiry(sec_file, key)
+                    updates.append("Cleared expiry")
+            print(f"{'; '.join(updates)} for {group}.{key}")
             return 0
         die("refusing to store empty value")
 
@@ -616,6 +913,13 @@ def cmd_set(args: argparse.Namespace) -> int:
 
     if message is not None:
         set_yaml_key_comment(sec_file, group, key, message)
+    if expires_arg is not None:
+        if parsed_expiry is not None:
+            set_key_expiry(sec_file, key, parsed_expiry)
+        else:
+            clear_key_expiry(sec_file, key)
+    elif key_exists:
+        warn_if_rotated_key_expired(sec_file, group, key)
 
     print(f"Saved {group}.{key} (len={len(val)})")
     return 0
@@ -634,7 +938,7 @@ def cmd_unset(args: argparse.Namespace) -> int:
     if not VALID_KEY_RE.match(key):
         die(f"invalid key name: {key!r}")
 
-    groups, _ = decrypt_all(sec_file)
+    groups, _, expires = decrypt_all(sec_file)
     if group not in groups or key not in groups[group]:
         die(f"unknown key: {group}.{key}")
 
@@ -652,6 +956,9 @@ def cmd_unset(args: argparse.Namespace) -> int:
     if proc.returncode != 0:
         err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
         die(f"failed to remove {group}.{key}: {err}")
+
+    if key in expires:
+        clear_key_expiry(sec_file, key)
 
     print(f"Removed {group}.{key}")
     return 0
@@ -770,7 +1077,7 @@ def cmd_get(args: argparse.Namespace) -> int:
         return 2
 
     sec_file = get_sec_file()
-    groups, flat = decrypt_all(sec_file)
+    groups, flat, expires = decrypt_all(sec_file)
     target = args.target
 
     if "." in target:
@@ -783,6 +1090,12 @@ def cmd_get(args: argparse.Namespace) -> int:
         _, val = flat[target]
     else:
         die(f"unknown key: {target}")
+
+    if key in expires:
+        from datetime import datetime, timezone
+
+        if is_expired_iso(expires[key], datetime.now(timezone.utc)):
+            print(f"sec: warning: {key} is expired", file=sys.stderr)
 
     if args.clip:
         backend = copy_to_clipboard(val)
@@ -890,8 +1203,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     cmd = split_run_command(args.cmd)
     sec_file = get_sec_file()
-    groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(args.targets, groups, flat)
+    groups, flat, expires = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(args.targets, groups, flat), expires)
 
     child_env = build_scoped_env(flat, selected)
     regex, repl_map, max_pat_len = build_redactor(selected)
@@ -942,8 +1255,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 def run_exec(targets: str, raw_cmd: list[str]) -> int:
     cmd = split_run_command(raw_cmd)
     sec_file = os.path.expanduser(os.environ.get("SEC_FILE") or DEFAULT_SEC_FILE_STR)
-    groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(targets, groups, flat)
+    groups, flat, expires = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(targets, groups, flat), expires)
 
     child_env = build_scoped_env(flat, selected)
     try:
@@ -1030,8 +1343,8 @@ def cmd_env(args: argparse.Namespace) -> int:
         die("missing targets (expected: sec env [--export|--unset] <group|KEY,...>)")
 
     spec = ",".join(args.targets)
-    groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(spec, groups, flat)
+    groups, flat, expires = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat), expires)
 
     for key, val in selected.items():
         print(f"export {key}={shlex.quote(val)}")
@@ -1119,7 +1432,7 @@ def render_hook(shell: str, raw_wraps: list[str]) -> int:
 _sec_targets() {
   local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
   [[ -r "$_f" ]] || return 0
-  awk '/^sops:/{exit} /^[A-Za-z0-9_-]+:/{sub(/:.*/,""); print} /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+  awk '/^sops:/{exit} /^_sec_expires:/{skip=1; next} /^[A-Za-z0-9_-]+:/{skip=0; sub(/:.*/,""); print; next} !skip && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
 }
 
 _sec() {
@@ -1169,7 +1482,7 @@ fi"""
 _sec_targets() {
   local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
   [ -r "$_f" ] || return 0
-  awk '/^sops:/{exit} /^[A-Za-z0-9_-]+:/{sub(/:.*/,""); print} /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+  awk '/^sops:/{exit} /^_sec_expires:/{skip=1; next} /^[A-Za-z0-9_-]+:/{skip=0; sub(/:.*/,""); print; next} !skip && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
 }
 
 _sec_complete() {
@@ -1315,8 +1628,8 @@ def cmd_shim_exec(raw_args: list[str]) -> int:
     age_key_file = os.path.expanduser(os.environ.get("SOPS_AGE_KEY_FILE") or DEFAULT_AGE_KEY_FILE_STR)
     has_age = "SOPS_AGE_KEY" in os.environ or os.path.exists(age_key_file)
     if os.path.isfile(sec_file) and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
-        groups, flat = decrypt_all(sec_file)
-        selected = resolve_targets(target_spec, groups, flat)
+        groups, flat, expires = decrypt_all(sec_file)
+        selected, _ = filter_expired_selected(resolve_targets(target_spec, groups, flat), expires)
         child_env = build_scoped_env(flat, selected)
         try:
             os.execvpe(real_bin, [real_bin, *tool_args], child_env)
@@ -1464,6 +1777,8 @@ def cmd_import(args: argparse.Namespace) -> int:
     group = args.group
     if not VALID_GROUP_RE.match(group):
         die(f"invalid group name: {group!r}")
+    if group in RESERVED_GROUPS:
+        die(f"reserved group name: {group!r}")
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
 
@@ -1568,8 +1883,8 @@ def cmd_import(args: argparse.Namespace) -> int:
 def cmd_shell(args: argparse.Namespace) -> int:
     spec = ",".join(args.targets)
     sec_file = get_sec_file()
-    groups, flat = decrypt_all(sec_file)
-    selected = resolve_targets(spec, groups, flat)
+    groups, flat, expires = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat), expires)
 
     child_env = build_scoped_env(flat, selected)
     child_env["SEC_SHELL"] = spec
@@ -1623,7 +1938,7 @@ def cmd_check(_args: argparse.Namespace) -> int:
         return 1
 
     meta = parse_yaml_meta(sec_file)
-    groups, flat = decrypt_all(sec_file)
+    groups, flat, expires = decrypt_all(sec_file)
 
     for grp, mapping in groups.items():
         for k, v in mapping.items():
@@ -1643,12 +1958,32 @@ def cmd_check(_args: argparse.Namespace) -> int:
                     f"key mismatch in group '{g}': metadata={meta_groups[g]} vs decrypted={dec_groups[g]}"
                 )
 
+    raw_exp_keys = parse_raw_expiry_keys(sec_file)
+    if raw_exp_keys != set(expires.keys()):
+        errors.append(
+            f"plaintext expiry keys {sorted(raw_exp_keys)} != decrypted expiry keys {sorted(expires.keys())}"
+        )
+
+    expired_count = 0
+    if expires:
+        from datetime import datetime, timezone
+
+        now_utc = datetime.now(timezone.utc)
+        for k, exp_iso in expires.items():
+            if k not in flat:
+                errors.append(f"orphaned expiration entry in {EXPIRES_SECTION}: {k}")
+            elif parse_iso_utc(exp_iso) is None:
+                errors.append(f"invalid expiration timestamp for {k}: {exp_iso!r}")
+            elif is_expired_iso(exp_iso, now_utc):
+                expired_count += 1
+
     if errors:
         for err in errors:
             print(f"sec check: ERROR: {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: {len(groups)} groups, {len(flat)} keys")
+    suffix = f" ({expired_count} expired)" if expired_count else ""
+    print(f"OK: {len(groups)} groups, {len(flat)} keys{suffix}")
     return 0
 
 
@@ -1683,6 +2018,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COMMENT",
         help="Set or update key comment shown by 'sec ls' (pass '' to clear)",
+    )
+    p_set.add_argument(
+        "-e",
+        "--expires",
+        default=None,
+        metavar="TIME",
+        help="Expiration duration or timestamp (e.g. 12h, 7d, 2026-12-31, or 'never' to clear)",
     )
     p_set.set_defaults(func=cmd_set)
 

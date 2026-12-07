@@ -885,6 +885,184 @@ class SecCliTests(unittest.TestCase):
         # 8. Sibling key comments stay untouched
         self.assertIn("Replace or remove this placeholder", self.run_sec("ls").stdout)
 
+    def test_key_expiration_display_enforcement_and_lifecycle(self) -> None:
+        self.init_store()
+        short_val = "short-lived-secret-111"
+        old_val = "expired-secret-value-222"
+
+        # 1. New key with -e 12h and -m comment
+        r1 = self.run_sec(
+            "set",
+            "temp",
+            "SHORT_KEY",
+            "-e",
+            "12h",
+            "-m",
+            "Temp token",
+            stdin_text=short_val + "\n",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        ls_txt = self.run_sec("ls")
+        self.assertEqual(ls_txt.returncode, 0, ls_txt.stderr)
+        self.assertRegex(ls_txt.stdout, r"SHORT_KEY\s+\((?:11h59min|12h)\)\s+# Temp token")
+        self.assertNotIn("[_sec_expires]", ls_txt.stdout)
+
+        ls_json = self.run_sec("ls", "--json")
+        self.assertEqual(ls_json.returncode, 0, ls_json.stderr)
+        data = json.loads(ls_json.stdout)
+        self.assertNotIn("_sec_expires", data["groups"])
+        short_entry = data["groups"]["temp"][0]
+        self.assertIn("expires_at", short_entry)
+        self.assertIs(short_entry["expired"], False)
+        default_entry = data["groups"]["default"][0]
+        self.assertNotIn("expires_at", default_entry)
+
+        chk1 = self.run_sec("check")
+        self.assertEqual(chk1.returncode, 0, chk1.stderr)
+        self.assertEqual(chk1.stdout.strip(), "OK: 2 groups, 2 keys")
+
+        # 2. Already expired key stays retained in store, marked (expired), excluded from injection
+        r2 = self.run_sec(
+            "set",
+            "temp",
+            "OLD_KEY",
+            "-e",
+            "2020-01-01T00:00:00Z",
+            stdin_text=old_val + "\n",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        ls2 = self.run_sec("ls")
+        self.assertEqual(ls2.returncode, 0, ls2.stderr)
+        self.assertRegex(ls2.stdout, r"OLD_KEY\s+\(expired\)")
+        self.assertNotIn(old_val, ls2.stdout)
+
+        data2 = json.loads(self.run_sec("ls", "--json").stdout)
+        temp_by_key = {item["key"]: item for item in data2["groups"]["temp"]}
+        self.assertIs(temp_by_key["OLD_KEY"]["expired"], True)
+
+        # Injection surfaces skip OLD_KEY, scrub inherited OLD_KEY from parent env, and inject SHORT_KEY
+        check_py = (
+            "import os; "
+            f"assert os.environ.get('SHORT_KEY') == {short_val!r}; "
+            "assert 'OLD_KEY' not in os.environ; "
+            "print('SHORT=' + os.environ['SHORT_KEY']); "
+            "print('OLD=' + os.environ.get('OLD_KEY', ''))"
+        )
+        run_res = self.run_sec(
+            "run",
+            "temp",
+            "--",
+            sys.executable,
+            "-c",
+            check_py,
+            extra_env={"OLD_KEY": "stale-inherited"},
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertEqual(run_res.stdout.splitlines(), ["SHORT=[REDACTED:SHORT_KEY]", "OLD="])
+        self.assertIn("skipping expired key(s): OLD_KEY", run_res.stderr)
+
+        exec_res = self.run_sec(
+            "exec",
+            "temp",
+            "--",
+            sys.executable,
+            "-c",
+            check_py,
+            extra_env={"OLD_KEY": "stale-inherited"},
+        )
+        self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
+        self.assertEqual(exec_res.stdout.splitlines(), [f"SHORT={short_val}", "OLD="])
+        self.assertIn("skipping expired key(s): OLD_KEY", exec_res.stderr)
+
+        env_res = self.run_sec("env", "--export", "temp")
+        self.assertEqual(env_res.returncode, 0, env_res.stderr)
+        self.assertIn(f"export SHORT_KEY={short_val}", env_res.stdout)
+        self.assertNotIn("OLD_KEY", env_res.stdout)
+        self.assertIn("skipping expired key(s): OLD_KEY", env_res.stderr)
+
+        unset_env = self.run_sec("env", "--unset", "temp")
+        self.assertEqual(unset_env.returncode, 0, unset_env.stderr)
+        self.assertIn("OLD_KEY", unset_env.stdout)
+
+        shell_res = self.run_sec(
+            "shell",
+            "temp",
+            stdin_text='printf "SHORT=%s OLD=%s\\n" "${SHORT_KEY:-}" "${OLD_KEY:-}"\n',
+            extra_env={"SHELL": "/bin/sh", "OLD_KEY": "stale-inherited"},
+        )
+        self.assertEqual(shell_res.returncode, 0, shell_res.stderr)
+        self.assertEqual(shell_res.stdout.strip(), f"SHORT={short_val} OLD=")
+        self.assertIn("skipping expired key(s): OLD_KEY", shell_res.stderr)
+
+        shim_dir = self.root / "exp-shim"
+        real_dir = self.root / "exp-real"
+        shim_dir.mkdir()
+        real_dir.mkdir()
+        real_tool = real_dir / "exptool"
+        real_tool.write_text(
+            "#!/usr/bin/env sh\n"
+            'printf "SHORT=%s OLD=%s\\n" "${SHORT_KEY:-}" "${OLD_KEY:-}"\n',
+            encoding="utf-8",
+        )
+        os.chmod(real_tool, 0o755)
+        self.assertEqual(self.run_sec("shim", "exptool", "temp", "--bin-dir", str(shim_dir)).returncode, 0)
+        shim_env = self.base_env.copy()
+        shim_env["OLD_KEY"] = "stale-inherited"
+        shim_env["PATH"] = os.pathsep.join([str(shim_dir), str(SEC_BIN.parent), str(real_dir), shim_env.get("PATH", "")])
+        shim_proc = subprocess.run([str(shim_dir / "exptool")], env=shim_env, capture_output=True, text=True)
+        self.assertEqual(shim_proc.returncode, 0, shim_proc.stderr)
+        self.assertEqual(shim_proc.stdout.strip(), f"SHORT={short_val} OLD=")
+        self.assertIn("skipping expired key(s): OLD_KEY", shim_proc.stderr)
+
+        chk2 = self.run_sec("check")
+        self.assertEqual(chk2.returncode, 0, chk2.stderr)
+        self.assertEqual(chk2.stdout.strip(), "OK: 2 groups, 3 keys (1 expired)")
+
+        # 3. Renew and clear expiry without changing stored value
+        renew = self.run_sec("set", "temp", "OLD_KEY", "-e", "2d", stdin_text="")
+        self.assertEqual(renew.returncode, 0, renew.stderr)
+        self.assertRegex(self.run_sec("ls").stdout, r"OLD_KEY\s+\((?:1d23h|2d)\)")
+        exec_renewed = self.run_sec("exec", "OLD_KEY", "--", sys.executable, "-c", "import os; print(os.environ['OLD_KEY'])")
+        self.assertEqual(exec_renewed.returncode, 0, exec_renewed.stderr)
+        self.assertEqual(exec_renewed.stdout.strip(), old_val)
+
+        cleared = self.run_sec("set", "temp", "OLD_KEY", "-e", "never", stdin_text="")
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("Cleared expiry", cleared.stdout)
+        data3 = json.loads(self.run_sec("ls", "--json").stdout)
+        temp3 = {item["key"]: item for item in data3["groups"]["temp"]}
+        self.assertNotIn("expires_at", temp3["OLD_KEY"])
+
+        # 4. Removing expiring key cleans up _sec_expires cleanly
+        self.assertEqual(self.run_sec("unset", "temp", "SHORT_KEY").returncode, 0)
+        chk3 = self.run_sec("check")
+        self.assertEqual(chk3.returncode, 0, chk3.stderr)
+        self.assertEqual(chk3.stdout.strip(), "OK: 2 groups, 2 keys")
+
+        # 5. Validation guards & completion filtering
+        self.assertNotEqual(self.run_sec("set", "temp", "BAD_KEY", "-e", "bogus", stdin_text="abc\n").returncode, 0)
+        self.assertNotEqual(self.run_sec("set", "temp", "ZERO_KEY", "-e", "0m", stdin_text="abc\n").returncode, 0)
+        self.assertNotEqual(self.run_sec("set", "_sec_expires", "FOO", stdin_text="abc\n").returncode, 0)
+
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            comp_env = self.base_env.copy()
+            comp_env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{comp_env.get('PATH', '')}"
+            proc = subprocess.run(
+                [shell_path, "-u", "-c", f'eval "$(command sec hook {shell_name})"; _sec_targets'],
+                env=comp_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = proc.stdout.splitlines()
+            self.assertNotIn("_sec_expires", lines)
+            self.assertEqual(lines.count("OLD_KEY"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
