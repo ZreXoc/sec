@@ -800,6 +800,91 @@ class SecCliTests(unittest.TestCase):
         finally:
             os.chmod(ro_sec, 0o700)
 
+    def test_set_comment_add_update_preserve_and_clear(self) -> None:
+        self.init_store()
+        val_1 = "comment-secret-value-111"
+        val_2 = "comment-secret-value-222"
+
+        # 1. New key with -m attaches encrypted comment shown by sec ls / ls --json
+        r1 = self.run_sec("set", "llm", "API_KEY", "-m", "Primary LLM key", stdin_text=val_1 + "\n")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("Saved llm.API_KEY", r1.stdout)
+
+        ls_txt = self.run_sec("ls")
+        self.assertEqual(ls_txt.returncode, 0, ls_txt.stderr)
+        self.assertIn("API_KEY", ls_txt.stdout)
+        self.assertIn("Primary LLM key", ls_txt.stdout)
+
+        ls_json = self.run_sec("ls", "--json")
+        self.assertEqual(ls_json.returncode, 0, ls_json.stderr)
+        data = json.loads(ls_json.stdout)
+        llm_entries = {item["key"]: item["description"] for item in data["groups"]["llm"]}
+        self.assertEqual(llm_entries["API_KEY"], "Primary LLM key")
+
+        ls_nodec = self.run_sec("ls", "--no-decrypt")
+        self.assertEqual(ls_nodec.returncode, 0, ls_nodec.stderr)
+        self.assertNotIn("ENC[", ls_nodec.stdout)
+
+        chk = self.run_sec("check")
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        ex1 = self.run_sec("exec", "llm", "--", sys.executable, "-c", "import os; print(os.environ['API_KEY'])")
+        self.assertEqual(ex1.returncode, 0, ex1.stderr)
+        self.assertEqual(ex1.stdout.strip(), val_1)
+
+        # 2. Rotate value without -m preserves existing comment
+        r2 = self.run_sec("set", "llm", "API_KEY", stdin_text=val_2 + "\n")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        data2 = json.loads(self.run_sec("ls", "--json").stdout)
+        self.assertEqual(data2["groups"]["llm"][0]["description"], "Primary LLM key")
+        ex2 = self.run_sec("exec", "llm", "--", sys.executable, "-c", "import os; print(os.environ['API_KEY'])")
+        self.assertEqual(ex2.stdout.strip(), val_2)
+
+        # 3. Update comment only on existing key with empty stdin (and ignore caller SOPS_EDITOR)
+        r3 = self.run_sec(
+            "set",
+            "llm",
+            "API_KEY",
+            "-m",
+            "Rotated prod key",
+            stdin_text="",
+            extra_env={"SOPS_EDITOR": "false"},
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn("Updated comment for llm.API_KEY", r3.stdout)
+        ls3 = self.run_sec("ls")
+        self.assertIn("Rotated prod key", ls3.stdout)
+        self.assertNotIn("Primary LLM key", ls3.stdout)
+        ex3 = self.run_sec("exec", "llm", "--", sys.executable, "-c", "import os; print(os.environ['API_KEY'])")
+        self.assertEqual(ex3.stdout.strip(), val_2)
+
+        # 4. Identical comment (sops exit code 200 no-op) exits 0 cleanly
+        r4 = self.run_sec("set", "llm", "API_KEY", "-m", "Rotated prod key", stdin_text="")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+
+        # 5. Multi-line comment renders joined in sec ls and passes sec check
+        r5 = self.run_sec("set", "llm", "API_KEY", "-m", "Line one\nLine two", stdin_text="")
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        ls5 = self.run_sec("ls")
+        self.assertIn("Line one; Line two", ls5.stdout)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        # 6. Empty -m clears the comment cleanly
+        r6 = self.run_sec("set", "llm", "API_KEY", "-m", "", stdin_text="")
+        self.assertEqual(r6.returncode, 0, r6.stderr)
+        self.assertIn("Cleared comment for llm.API_KEY", r6.stdout)
+        data6 = json.loads(self.run_sec("ls", "--json").stdout)
+        self.assertEqual(data6["groups"]["llm"][0]["description"], "")
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        # 7. New key with -m and empty stdin still refuses empty value
+        r7 = self.run_sec("set", "llm", "NEW_KEY", "-m", "note", stdin_text="")
+        self.assertNotEqual(r7.returncode, 0)
+        self.assertIn("empty value", r7.stderr)
+
+        # 8. Sibling key comments stay untouched
+        self.assertIn("Replace or remove this placeholder", self.run_sec("ls").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

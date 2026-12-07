@@ -456,6 +456,102 @@ def cmd_edit(_args: argparse.Namespace) -> int:
     return 0
 
 
+def update_yaml_key_comment(text: str, group: str, key: str, comment: str) -> str:
+    """Attach, replace, or clear indented `#` comment lines directly above `group`.`key`."""
+    lines = text.splitlines()
+    current_group: str | None = None
+    key_idx: int | None = None
+
+    for idx, raw_line in enumerate(lines):
+        if raw_line.rstrip() == "sops:":
+            break
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            m_grp = GROUP_RE.match(raw_line)
+            if m_grp:
+                current_group = m_grp.group(1)
+                if current_group == "sops":
+                    break
+            else:
+                current_group = None
+            continue
+        if current_group == group:
+            m_key = KEY_RE.match(raw_line)
+            if m_key:
+                found_key = m_key.group(1) or m_key.group(2) or m_key.group(3)
+                if found_key == key:
+                    key_idx = idx
+                    break
+
+    if key_idx is None:
+        die(f"key not found in YAML: {group}.{key}")
+
+    indent = lines[key_idx][: len(lines[key_idx]) - len(lines[key_idx].lstrip(" \t"))]
+    comment_start = key_idx
+    while (
+        comment_start > 0
+        and lines[comment_start - 1].startswith((" ", "\t"))
+        and lines[comment_start - 1].lstrip().startswith("#")
+    ):
+        comment_start -= 1
+
+    new_comments = [f"{indent}# {ln.strip()}" for ln in comment.splitlines() if ln.strip()]
+    lines[comment_start:key_idx] = new_comments
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def cmd_edit_comment(raw_args: list[str]) -> int:
+    if len(raw_args) != 1:
+        die("usage: sec _edit-comment <yaml-path>", code=2)
+
+    group = os.environ.get("_SEC_COMMENT_GROUP", "")
+    key = os.environ.get("_SEC_COMMENT_KEY", "")
+    comment = os.environ.get("_SEC_COMMENT_TEXT")
+    if not group or not key or comment is None:
+        die("missing comment editor context", code=2)
+
+    path = raw_args[0]
+    with open(path, "r", encoding="utf-8") as handle:
+        original = handle.read()
+    updated = update_yaml_key_comment(original, group, key, comment)
+    if updated != original:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+    return 0
+
+
+def set_yaml_key_comment(
+    sec_file: os.PathLike[str] | str,
+    group: str,
+    key: str,
+    comment: str,
+) -> None:
+    import shlex
+    import subprocess
+
+    editor_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))} _edit-comment"
+    env = sops_env()
+    env["SOPS_EDITOR"] = editor_cmd
+    env["EDITOR"] = editor_cmd
+    env.pop("VISUAL", None)
+    env["_SEC_COMMENT_GROUP"] = group
+    env["_SEC_COMMENT_KEY"] = key
+    env["_SEC_COMMENT_TEXT"] = comment
+
+    proc = subprocess.run(
+        ["sops", str(sec_file)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode not in (0, 200):
+        err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
+        die(f"failed to update comment for {group}.{key}: {err}")
+
+
 def cmd_set(args: argparse.Namespace) -> int:
     import getpass
     import json
@@ -465,25 +561,41 @@ def cmd_set(args: argparse.Namespace) -> int:
     sec_file = get_sec_file()
     group = args.group
     key = args.key
+    message = args.message
 
     if not VALID_GROUP_RE.match(group):
         die(f"invalid group name: {group!r}")
     if not VALID_KEY_RE.match(key):
         die(f"invalid key name: {key!r}")
+    if message is not None and "\x00" in message:
+        die("comment must not contain NUL bytes", code=2)
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
     if not sec_file.exists():
         die(f"secrets file not found: {sec_file}")
 
+    meta = parse_yaml_meta(sec_file)
+    key_exists = group in meta and any(k == key for k, _ in meta[group])
+
     if sys.stdin.isatty():
-        val = getpass.getpass(f"Value for {group}.{key}: ")
+        prompt = (
+            f"Value for {group}.{key} (Enter to keep existing): "
+            if key_exists and message is not None
+            else f"Value for {group}.{key}: "
+        )
+        val = getpass.getpass(prompt)
     else:
         val = sys.stdin.read().rstrip("\r\n")
 
     if not val:
+        if key_exists and message is not None:
+            set_yaml_key_comment(sec_file, group, key, message)
+            has_comment = any(ln.strip() for ln in message.splitlines())
+            action = "Updated" if has_comment else "Cleared"
+            print(f"{action} comment for {group}.{key}")
+            return 0
         die("refusing to store empty value")
 
-    meta = parse_yaml_meta(sec_file)
     if group in meta:
         index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
         stdin_payload = json.dumps(val)
@@ -501,6 +613,9 @@ def cmd_set(args: argparse.Namespace) -> int:
     if proc.returncode != 0:
         err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
         die(f"failed to update {group}.{key}: {err}")
+
+    if message is not None:
+        set_yaml_key_comment(sec_file, group, key, message)
 
     print(f"Saved {group}.{key} (len={len(val)})")
     return 0
@@ -1562,6 +1677,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = sub.add_parser("set", help="Set or rotate a single key in a group")
     p_set.add_argument("group", help="Group name (e.g. llm, ops, app)")
     p_set.add_argument("key", help="Environment variable name")
+    p_set.add_argument(
+        "-m",
+        "--message",
+        default=None,
+        metavar="COMMENT",
+        help="Set or update key comment shown by 'sec ls' (pass '' to clear)",
+    )
     p_set.set_defaults(func=cmd_set)
 
     p_unset = sub.add_parser("unset", aliases=["rm"], help="Remove a key from a group")
@@ -1663,6 +1785,8 @@ def main(argv: list[str] | None = None) -> int:
         subcmd = raw_argv[0]
         if subcmd == "_shim":
             return cmd_shim_exec(raw_argv[1:])
+        if subcmd == "_edit-comment":
+            return cmd_edit_comment(raw_argv[1:])
         if subcmd == "hook":
             rc = try_fast_hook(raw_argv[1:])
             if rc is not None:

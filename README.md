@@ -61,7 +61,7 @@ sec init
 # 2. Import an existing .env / shell file or set keys individually
 sec import llm .env --dry-run
 sec import llm .env
-sec set github GH_TOKEN
+sec set github GH_TOKEN -m "GitHub PAT"
 
 # 3. Inspect configured groups and keys
 sec ls
@@ -139,7 +139,7 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | --- | --- |
 | `sec init [--force]` | Create `age` keypair, `.sops.yaml`, and starter encrypted file |
 | `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
-| `sec set <group> <KEY>` | Add or rotate a key (hidden prompt or stdin) |
+| `sec set <group> <KEY> [-m "comment"]` | Add or rotate a key and optional comment (hidden prompt or stdin) |
 | `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
 | `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
 | `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |

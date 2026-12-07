@@ -61,7 +61,7 @@ sec init
 # 2. 从现有 .env / shell 配置批量导入，或逐条写入
 sec import llm .env --dry-run
 sec import llm .env
-sec set github GH_TOKEN
+sec set github GH_TOKEN -m "GitHub PAT"
 
 # 3. 查看已配置的分组与键名
 sec ls
@@ -139,7 +139,7 @@ eval "$(sec env llm)"
 | --- | --- |
 | `sec init [--force]` | 生成 `age` 密钥对、`.sops.yaml` 与初始加密文件 |
 | `sec ls [group] [--json] [--no-decrypt]` | 列出分组、键名与注释（不输出密钥值） |
-| `sec set <group> <KEY>` | 新增或轮换单个密钥（隐藏输入或从 stdin 读取） |
+| `sec set <group> <KEY> [-m "注释"]` | 新增或轮换单个密钥及可选注释（隐藏输入或从 stdin 读取） |
 | `sec unset <group> <KEY>` | 删除单个密钥（自动清理空分组） |
 | `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
 | `sec edit` | 调用 `$EDITOR` 与 `sops` 直接编辑密文 |
