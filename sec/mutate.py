@@ -1,0 +1,397 @@
+"""Key creation, rotation, comments, deletion, and dotenv import commands."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+from .common import (
+    GROUP_RE,
+    IMPORT_LINE_RE,
+    KEY_RE,
+    RESERVED_GROUPS,
+    VALID_GROUP_RE,
+    VALID_KEY_RE,
+    die,
+    get_sec_file,
+    sops_env,
+)
+from .expiry import (
+    clear_key_expiry,
+    parse_expires_spec,
+    set_key_expiry,
+    warn_if_rotated_key_expired,
+)
+from .store import decrypt_all, parse_yaml_meta
+
+
+def update_yaml_key_comment(text: str, group: str, key: str, comment: str) -> str:
+    """Attach, replace, or clear indented `#` comment lines directly above `group`.`key`."""
+    lines = text.splitlines()
+    current_group: str | None = None
+    key_idx: int | None = None
+
+    for idx, raw_line in enumerate(lines):
+        if raw_line.rstrip() == "sops:":
+            break
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            m_grp = GROUP_RE.match(raw_line)
+            if m_grp:
+                current_group = m_grp.group(1)
+                if current_group == "sops":
+                    break
+            else:
+                current_group = None
+            continue
+        if current_group == group:
+            m_key = KEY_RE.match(raw_line)
+            if m_key:
+                found_key = m_key.group(1) or m_key.group(2) or m_key.group(3)
+                if found_key == key:
+                    key_idx = idx
+                    break
+
+    if key_idx is None:
+        die(f"key not found in YAML: {group}.{key}")
+
+    indent = lines[key_idx][: len(lines[key_idx]) - len(lines[key_idx].lstrip(" \t"))]
+    comment_start = key_idx
+    while (
+        comment_start > 0
+        and lines[comment_start - 1].startswith((" ", "\t"))
+        and lines[comment_start - 1].lstrip().startswith("#")
+    ):
+        comment_start -= 1
+
+    new_comments = [f"{indent}# {ln.strip()}" for ln in comment.splitlines() if ln.strip()]
+    lines[comment_start:key_idx] = new_comments
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def cmd_edit_comment(raw_args: list[str]) -> int:
+    if len(raw_args) != 1:
+        die("usage: sec _edit-comment <yaml-path>", code=2)
+
+    group = os.environ.get("_SEC_COMMENT_GROUP", "")
+    key = os.environ.get("_SEC_COMMENT_KEY", "")
+    comment = os.environ.get("_SEC_COMMENT_TEXT")
+    if not group or not key or comment is None:
+        die("missing comment editor context", code=2)
+
+    path = raw_args[0]
+    with open(path, "r", encoding="utf-8") as handle:
+        original = handle.read()
+    updated = update_yaml_key_comment(original, group, key, comment)
+    if updated != original:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+    return 0
+
+
+def set_yaml_key_comment(
+    sec_file: os.PathLike[str] | str,
+    group: str,
+    key: str,
+    comment: str,
+) -> None:
+    import shlex
+    import subprocess
+
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    editor_cmd = f"{shlex.quote(sys.executable)} -m sec _edit-comment"
+    env = sops_env()
+    prev_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{pkg_parent}{os.pathsep}{prev_pythonpath}" if prev_pythonpath else pkg_parent
+    )
+    env["SOPS_EDITOR"] = editor_cmd
+    env["EDITOR"] = editor_cmd
+    env.pop("VISUAL", None)
+    env["_SEC_COMMENT_GROUP"] = group
+    env["_SEC_COMMENT_KEY"] = key
+    env["_SEC_COMMENT_TEXT"] = comment
+
+    proc = subprocess.run(
+        ["sops", str(sec_file)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode not in (0, 200):
+        err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
+        die(f"failed to update comment for {group}.{key}: {err}")
+
+
+def cmd_set(args) -> int:
+    import getpass
+    import json
+    import shutil
+    import subprocess
+
+    sec_file = get_sec_file()
+    group = args.group
+    key = args.key
+    message = args.message
+    expires_arg = args.expires
+
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if group in RESERVED_GROUPS:
+        die(f"reserved group name: {group!r}")
+    if not VALID_KEY_RE.match(key):
+        die(f"invalid key name: {key!r}")
+    if message is not None and "\x00" in message:
+        die("comment must not contain NUL bytes", code=2)
+
+    parsed_expiry: str | None = None
+    if expires_arg is not None:
+        parsed_expiry = parse_expires_spec(expires_arg)
+
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    meta = parse_yaml_meta(sec_file)
+    key_exists = group in meta and any(k == key for k, _ in meta[group])
+    allow_keep = key_exists and (message is not None or expires_arg is not None)
+
+    if sys.stdin.isatty():
+        prompt = (
+            f"Value for {group}.{key} (Enter to keep existing): "
+            if allow_keep
+            else f"Value for {group}.{key}: "
+        )
+        val = getpass.getpass(prompt)
+    else:
+        val = sys.stdin.read().rstrip("\r\n")
+
+    if not val:
+        if allow_keep:
+            updates: list[str] = []
+            if message is not None:
+                set_yaml_key_comment(sec_file, group, key, message)
+                has_comment = any(ln.strip() for ln in message.splitlines())
+                updates.append(f"{'Updated' if has_comment else 'Cleared'} comment")
+            if expires_arg is not None:
+                if parsed_expiry is not None:
+                    set_key_expiry(sec_file, key, parsed_expiry)
+                    updates.append(f"Updated expiry ({parsed_expiry})")
+                else:
+                    clear_key_expiry(sec_file, key)
+                    updates.append("Cleared expiry")
+            print(f"{'; '.join(updates)} for {group}.{key}")
+            return 0
+        die("refusing to store empty value")
+
+    if group in meta:
+        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
+        stdin_payload = json.dumps(val)
+    else:
+        index_expr = f"[{json.dumps(group)}]"
+        stdin_payload = json.dumps({key: val})
+
+    proc = subprocess.run(
+        ["sops", "set", "--value-stdin", str(sec_file), index_expr],
+        input=stdin_payload,
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+        die(f"failed to update {group}.{key}: {err}")
+
+    if message is not None:
+        set_yaml_key_comment(sec_file, group, key, message)
+    if expires_arg is not None:
+        if parsed_expiry is not None:
+            set_key_expiry(sec_file, key, parsed_expiry)
+        else:
+            clear_key_expiry(sec_file, key)
+    elif key_exists:
+        warn_if_rotated_key_expired(sec_file, group, key)
+
+    print(f"Saved {group}.{key} (len={len(val)})")
+    return 0
+
+
+def cmd_unset(args) -> int:
+    import json
+    import subprocess
+
+    sec_file = get_sec_file()
+    group = args.group
+    key = args.key
+
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if not VALID_KEY_RE.match(key):
+        die(f"invalid key name: {key!r}")
+
+    groups, _, expires = decrypt_all(sec_file)
+    if group not in groups or key not in groups[group]:
+        die(f"unknown key: {group}.{key}")
+
+    if len(groups[group]) == 1:
+        index_expr = f"[{json.dumps(group)}]"
+    else:
+        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
+
+    proc = subprocess.run(
+        ["sops", "unset", str(sec_file), index_expr],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
+        die(f"failed to remove {group}.{key}: {err}")
+
+    if key in expires:
+        clear_key_expiry(sec_file, key)
+
+    print(f"Removed {group}.{key}")
+    return 0
+
+
+def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
+    """Parse KEY=VALUE / export KEY=VALUE lines into (key, value, warn_dollar)."""
+    items: list[tuple[str, str, bool]] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = IMPORT_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        key, raw_rhs = m.group(1), m.group(2).strip()
+        warn_dollar = False
+        if len(raw_rhs) >= 2 and raw_rhs[0] == "'" and raw_rhs[-1] == "'":
+            val = raw_rhs[1:-1]
+        elif len(raw_rhs) >= 2 and raw_rhs[0] == '"' and raw_rhs[-1] == '"':
+            inner = raw_rhs[1:-1]
+            val = inner.replace(r'\"', '"').replace(r"\\", "\\")
+            warn_dollar = "$" in val
+        else:
+            val = raw_rhs
+            warn_dollar = "$" in val
+        if val:
+            items.append((key, val, warn_dollar))
+    return items
+
+
+def cmd_import(args) -> int:
+    import json
+    import pathlib
+    import shutil
+    import subprocess
+
+    group = args.group
+    if not VALID_GROUP_RE.match(group):
+        die(f"invalid group name: {group!r}")
+    if group in RESERVED_GROUPS:
+        die(f"reserved group name: {group!r}")
+    if not shutil.which("sops"):
+        die("sops binary not found in PATH")
+
+    sec_file = get_sec_file()
+    if not sec_file.exists():
+        die(f"secrets file not found: {sec_file}")
+
+    if args.file == "-":
+        raw_text = sys.stdin.read()
+    else:
+        src_path = pathlib.Path(args.file).expanduser()
+        if not src_path.is_file():
+            die(f"source file not found: {src_path}")
+        raw_text = src_path.read_text(encoding="utf-8")
+
+    parsed = parse_env_assignments(raw_text)
+    parsed_map: dict[str, tuple[str, bool]] = {}
+    for k, v, warn_dollar in parsed:
+        parsed_map[k] = (v, warn_dollar)
+
+    if args.keys:
+        requested = [tok.strip() for tok in args.keys.split(",") if tok.strip()]
+        if not requested:
+            die("--keys must contain at least one key name")
+        filtered: dict[str, tuple[str, bool]] = {}
+        for req in requested:
+            if req not in parsed_map:
+                print(f"Warning: {req} not found in source file", file=sys.stderr)
+            else:
+                filtered[req] = parsed_map[req]
+        parsed_map = filtered
+
+    meta = parse_yaml_meta(sec_file)
+    existing_map = {k: g for g, entries in meta.items() for k, _ in entries}
+
+    to_import: dict[str, str] = {}
+    skipped_existing: list[str] = []
+
+    for key, (val, warn_dollar) in parsed_map.items():
+        if warn_dollar:
+            print(f"Warning: {key} contains '$' (not shell-expanded)", file=sys.stderr)
+        if key in existing_map:
+            if existing_map[key] != group:
+                print(
+                    f"Skipping {key}: already exists in group '{existing_map[key]}'",
+                    file=sys.stderr,
+                )
+                continue
+            if not args.overwrite:
+                skipped_existing.append(key)
+                continue
+        to_import[key] = val
+
+    if args.dry_run:
+        names = ", ".join(to_import.keys()) if to_import else "none"
+        print(
+            f"Dry run for group '{group}': would import {len(to_import)} key(s) ({names}), "
+            f"skipped {len(skipped_existing)} existing."
+        )
+        return 0
+
+    if not to_import:
+        print(f"Imported 0 key(s) into '{group}' (skipped {len(skipped_existing)} existing).")
+        return 0
+
+    env = sops_env()
+    if group not in meta:
+        proc = subprocess.run(
+            ["sops", "set", "--value-stdin", str(sec_file), f"[{json.dumps(group)}]"],
+            input=json.dumps(to_import),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+            die(f"failed to import into {group}: {err}")
+    else:
+        for key, val in to_import.items():
+            proc = subprocess.run(
+                [
+                    "sops",
+                    "set",
+                    "--value-stdin",
+                    str(sec_file),
+                    f"[{json.dumps(group)}][{json.dumps(key)}]",
+                ],
+                input=json.dumps(val),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
+                die(f"failed to import {group}.{key}: {err}")
+
+    suffix = f" (skipped {len(skipped_existing)} existing)" if skipped_existing else ""
+    print(f"Imported {len(to_import)} key(s) into '{group}': {', '.join(to_import.keys())}{suffix}")
+    return 0

@@ -51,9 +51,15 @@ jobs:
           test -f /tmp/sec-skill/SKILL.md
           ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill --uninstall
 
+          XDG_DATA_HOME=/tmp/sec-data ./install.sh --copy --bin-dir /tmp/sec-bin-copy --no-skill
+          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec --help
+          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec hook zsh >/dev/null
+          XDG_DATA_HOME=/tmp/sec-data ./install.sh --bin-dir /tmp/sec-bin-copy --no-skill --uninstall
+          test ! -e /tmp/sec-data/sec/sec
+
       - name: Lint shell scripts and test Python package install
         if: runner.os == 'Linux'
         run: |
-          shellcheck install.sh examples/wrapper.sh.example
+          shellcheck bin/sec install.sh examples/wrapper.sh.example
           python3 -m pip install --no-deps .
           sec --help

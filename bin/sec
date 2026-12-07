@@ -1,1 +1,59 @@
-../sec.py
+#!/bin/sh
+_sec_self="$0"
+while [ -L "$_sec_self" ]; do
+  _sec_l="$(readlink "$_sec_self")"
+  case "$_sec_l" in
+    /*) _sec_self="$_sec_l" ;;
+    *)
+      case "$_sec_self" in
+        */*) _sec_self="${_sec_self%/*}/$_sec_l" ;;
+        *) _sec_self="$_sec_l" ;;
+      esac
+      ;;
+  esac
+done
+case "$_sec_self" in
+  */*) _sec_root="${_sec_self%/*}/.." ;;
+  *) _sec_root=".." ;;
+esac
+if [ ! -d "$_sec_root/sec" ] && [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/sec/sec" ]; then
+  _sec_root="${XDG_DATA_HOME:-$HOME/.local/share}/sec"
+fi
+_sec_src="$_sec_root/sec/shell.py"
+
+if [ "${1:-}" = "hook" ]; then
+  _sec_cache=1
+  for _sec_a in "$@"; do
+    case "$_sec_a" in
+      -h|--help) _sec_cache=0; break ;;
+    esac
+  done
+  if [ "$_sec_cache" -eq 1 ]; then
+    if [ "$#" -eq 2 ] && { [ "$2" = "zsh" ] || [ "$2" = "bash" ]; }; then
+      _sec_k="$2"
+    else
+      _sec_ck="$(printf '%s\037' "$@" | cksum)"
+      _sec_k="${_sec_ck%% *}-${_sec_ck##* }"
+    fi
+    _sec_dir="${XDG_CACHE_HOME:-$HOME/.cache}/sec"
+    _sec_cf="$_sec_dir/hook-${_sec_k}.sh"
+    # shellcheck disable=SC3013
+    if [ -s "$_sec_cf" ] && [ ! "$_sec_self" -nt "$_sec_cf" ] && [ ! "$_sec_src" -nt "$_sec_cf" ]; then
+      exec cat "$_sec_cf"
+    fi
+    if mkdir -p "$_sec_dir" 2>/dev/null && [ -w "$_sec_dir" ]; then
+      _sec_tmp="$_sec_dir/.hook-${_sec_k}.$$"
+      if python3 -c 'import os, sys; sys.path.insert(0, os.path.abspath(sys.argv.pop(1))); from sec.cli import main; raise SystemExit(main())' "$_sec_root" "$@" > "$_sec_tmp"; then
+        mv -f "$_sec_tmp" "$_sec_cf" 2>/dev/null && exec cat "$_sec_cf"
+        cat "$_sec_tmp"
+        rm -f "$_sec_tmp"
+        exit 0
+      else
+        _sec_rc=$?
+        rm -f "$_sec_tmp"
+        exit "$_sec_rc"
+      fi
+    fi
+  fi
+fi
+exec python3 -c 'import os, sys; sys.path.insert(0, os.path.abspath(sys.argv.pop(1))); from sec.cli import main; raise SystemExit(main())' "$_sec_root" "$@"

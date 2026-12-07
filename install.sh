@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sec"
 SKILL_DIR="$HOME/.agents/skills/sec"
 MODE="symlink"
 INSTALL_SKILL=1
@@ -66,9 +67,16 @@ done
 TARGET_BIN="$BIN_DIR/sec"
 
 if [ "$UNINSTALL" -eq 1 ]; then
+  WAS_SYMLINK=0
+  [ -L "$TARGET_BIN" ] && WAS_SYMLINK=1
   if [ -L "$TARGET_BIN" ] || [ -f "$TARGET_BIN" ]; then
     rm -f "$TARGET_BIN"
     echo "Removed $TARGET_BIN"
+  fi
+  if [ "$WAS_SYMLINK" -eq 0 ] && [ -d "$DATA_DIR/sec" ]; then
+    rm -rf "$DATA_DIR/sec"
+    rmdir "$DATA_DIR" 2>/dev/null || true
+    echo "Removed $DATA_DIR/sec"
   fi
   if [ "$INSTALL_SKILL" -eq 1 ]; then
     if [ -L "$SKILL_DIR" ]; then
@@ -92,11 +100,16 @@ fi
 
 if [ "$MODE" = "symlink" ]; then
   ln -s "$REPO_DIR/bin/sec" "$TARGET_BIN"
+  echo "Installed binary ($MODE): $TARGET_BIN -> $REPO_DIR/bin/sec"
 else
   cp -L "$REPO_DIR/bin/sec" "$TARGET_BIN"
   chmod 755 "$TARGET_BIN"
+  mkdir -p "$DATA_DIR"
+  rm -rf "$DATA_DIR/sec"
+  cp -R "$REPO_DIR/sec" "$DATA_DIR/sec"
+  find "$DATA_DIR/sec" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  echo "Installed binary ($MODE): $TARGET_BIN (package: $DATA_DIR/sec)"
 fi
-echo "Installed binary ($MODE): $TARGET_BIN -> $REPO_DIR/bin/sec"
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
   mkdir -p "$(dirname -- "$SKILL_DIR")"

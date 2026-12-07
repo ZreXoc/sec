@@ -26,7 +26,7 @@ Repository = "https://github.com/ZreXoc/sec"
 Issues = "https://github.com/ZreXoc/sec/issues"
 
 [project.scripts]
-sec = "sec:main"
+sec = "sec.cli:main"
 
 [tool.setuptools]
-py-modules = ["sec"]
+packages = ["sec"]
