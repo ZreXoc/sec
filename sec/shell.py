@@ -102,7 +102,7 @@ _sec() {
     'init:Initialize age keypair and encrypted secrets file'
     'ls:List groups, keys, and comments'
     'set:Set or rotate a key'
-    'unset:Remove a key'
+    'unset:Remove a key or prune expired keys'
     'link:Link keys or groups into a composite group'
     'edit:Edit encrypted file in $EDITOR'
     'get:Copy secret to clipboard'

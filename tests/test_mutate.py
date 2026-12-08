@@ -349,6 +349,149 @@ class MutateTests(SecTestCase):
             self.assertNotIn("_sec_expires", lines)
             self.assertEqual(lines.count("OLD_KEY"), 1)
 
+    def test_unset_expired_dry_run_scoping_confirmation_and_link_pruning(self) -> None:
+        import pty
+
+        self.init_store()
+
+        # 1. No expired keys yet -> clean no-op
+        empty_res = self.run_sec("unset", "--expired")
+        self.assertEqual(empty_res.returncode, 0, empty_res.stderr)
+        self.assertIn("No expired keys found", empty_res.stdout)
+
+        # Populate full-expired group, partial-expired group, unexpiring key, and links
+        self.assertEqual(
+            self.run_sec("set", "temp", "EXP_1", "-e", "2020-01-01T00:00:00Z", stdin_text="exp-val-1\n").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_sec("set", "temp", "EXP_2", "-e", "2020-01-02T00:00:00Z", stdin_text="exp-val-2\n").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_sec("set", "mixed", "EXP_3", "-e", "2020-01-03T00:00:00Z", stdin_text="exp-val-3\n").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_sec("set", "mixed", "LIVE_1", "-e", "24h", stdin_text="live-val-1\n").returncode,
+            0,
+        )
+        self.assertEqual(self.run_sec("set", "other", "LIVE_2", stdin_text="live-val-2\n").returncode, 0)
+        self.assertEqual(
+            self.run_sec("link", "worker", "temp.EXP_1", "mixed.EXP_3", "mixed.LIVE_1").returncode,
+            0,
+        )
+        self.assertEqual(self.run_sec("link", "temp_holder", "temp").returncode, 0)
+
+        # 2. Invalid CLI combinations exit 2 cleanly
+        for bad_args in (
+            ("unset", "--expired", "temp", "EXP_1"),
+            ("unset", "--dry-run", "temp", "EXP_1"),
+            ("unset", "-y", "temp", "EXP_1"),
+            ("unset",),
+            ("unset", "--expired", "missing_group"),
+        ):
+            r_bad = self.run_sec(*bad_args)
+            self.assertNotEqual(r_bad.returncode, 0, f"expected failure for {bad_args}")
+
+        # 3. Non-TTY without -y refuses cleanly without modifying the store
+        r_nontty = self.run_sec("unset", "--expired", stdin_text="")
+        self.assertEqual(r_nontty.returncode, 2)
+        self.assertIn("-y/--yes", r_nontty.stderr)
+
+        # 4. --dry-run previews all 3 expired keys without mutating
+        r_dry = self.run_sec("unset", "--expired", "--dry-run")
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn("Would remove 3 expired key(s):", r_dry.stdout)
+        self.assertIn("temp.EXP_1", r_dry.stdout)
+        self.assertIn("temp.EXP_2", r_dry.stdout)
+        self.assertIn("mixed.EXP_3", r_dry.stdout)
+        self.assertNotIn("LIVE_1", r_dry.stdout)
+        self.assertEqual(len(json.loads(self.run_sec("ls", "--json").stdout)["groups"]["temp"]), 2)
+
+        # 5. Scoped cleanup (`temp -y`) deletes temp group, prunes links, leaves mixed untouched
+        r_scoped = self.run_sec("unset", "--expired", "temp", "-y")
+        self.assertEqual(r_scoped.returncode, 0, r_scoped.stderr)
+        self.assertIn("Removed 2 expired key(s): temp.EXP_1, temp.EXP_2", r_scoped.stdout)
+        self.assertIn("Pruned dangling link(s) from worker: temp.EXP_1", r_scoped.stdout)
+        self.assertIn("Pruned dangling link(s) from temp_holder: temp", r_scoped.stdout)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        data_after_scoped = json.loads(self.run_sec("ls", "--json").stdout)
+        self.assertNotIn("temp", data_after_scoped["groups"])
+        self.assertNotIn("temp_holder", data_after_scoped["links"])
+        self.assertEqual(data_after_scoped["links"]["worker"], ["mixed.EXP_3", "mixed.LIVE_1"])
+        self.assertEqual([item["key"] for item in data_after_scoped["groups"]["mixed"]], ["EXP_3", "LIVE_1"])
+
+        # No expired keys left in other -> clean message
+        self.assertIn(
+            "No expired keys found in group 'other'",
+            self.run_sec("unset", "--expired", "other").stdout,
+        )
+
+        # 6. Interactive PTY prompt (`sec rm --expired`) respects 'n' vs 'y'
+        def _run_pty(args: list[str], answer: str) -> tuple[int, str]:
+            master_fd, slave_fd = pty.openpty()
+            try:
+                proc = subprocess.Popen(
+                    [str(SEC_BIN), *args],
+                    env=self.base_env,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    close_fds=True,
+                )
+                os.close(slave_fd)
+                slave_fd = -1
+                os.write(master_fd, answer.encode("utf-8"))
+                chunks: list[bytes] = []
+                while True:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                rc = proc.wait(timeout=15)
+            finally:
+                if slave_fd >= 0:
+                    os.close(slave_fd)
+                os.close(master_fd)
+            return rc, b"".join(chunks).decode("utf-8", errors="replace")
+
+        rc_abort, out_abort = _run_pty(["rm", "--expired"], "n\n")
+        self.assertEqual(rc_abort, 1, out_abort)
+        self.assertIn("Aborted.", out_abort)
+
+        rc_confirm, out_confirm = _run_pty(["rm", "--expired"], "y\n")
+        self.assertEqual(rc_confirm, 0, out_confirm)
+        self.assertIn("Removed 1 expired key(s): mixed.EXP_3", out_confirm)
+        self.assertIn("Pruned dangling link(s) from worker: mixed.EXP_3", out_confirm)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        # 7. Single-arg group.KEY shorthand still works cleanly
+        r_short = self.run_sec("unset", "mixed.LIVE_1")
+        self.assertEqual(r_short.returncode, 0, r_short.stderr)
+        self.assertIn("Removed mixed.LIVE_1", r_short.stdout)
+        self.assertIn("Pruned dangling link(s) from worker: mixed.LIVE_1", r_short.stdout)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+        # 8. Removing every remaining key in store via --expired -y leaves valid empty store
+        self.assertEqual(
+            self.run_sec("set", "default", "EXAMPLE_KEY", "-e", "2020-01-01T00:00:00Z", stdin_text="ex\n").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_sec("set", "other", "LIVE_2", "-e", "2020-01-01T00:00:00Z", stdin_text="lv2\n").returncode,
+            0,
+        )
+        r_all_gone = self.run_sec("unset", "--expired", "-y")
+        self.assertEqual(r_all_gone.returncode, 0, r_all_gone.stderr)
+        chk_empty = self.run_sec("check")
+        self.assertEqual(chk_empty.returncode, 0, chk_empty.stderr)
+        self.assertEqual(chk_empty.stdout.strip(), "OK: 0 groups, 0 keys")
+
 
 if __name__ == "__main__":
     unittest.main()

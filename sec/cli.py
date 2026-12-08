@@ -58,9 +58,37 @@ def build_parser():
     )
     p_set.set_defaults(func=_lazy("mutate", "cmd_set"))
 
-    p_unset = sub.add_parser("unset", aliases=["rm"], help="Remove a key from a group")
-    p_unset.add_argument("group", help="Group name (e.g. llm, ops, app)")
-    p_unset.add_argument("key", help="Environment variable name")
+    p_unset = sub.add_parser(
+        "unset",
+        aliases=["rm"],
+        help="Remove a key from a group, or prune expired keys",
+    )
+    p_unset.add_argument(
+        "group",
+        nargs="?",
+        help="Group name (optional with --expired; also accepts group.KEY)",
+    )
+    p_unset.add_argument(
+        "key",
+        nargs="?",
+        help="Environment variable name (omit with --expired)",
+    )
+    p_unset.add_argument(
+        "--expired",
+        action="store_true",
+        help="Remove all expired keys (optionally scoped to one group)",
+    )
+    p_unset.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview expired keys that would be removed without modifying the store",
+    )
+    p_unset.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation when removing expired keys",
+    )
     p_unset.set_defaults(func=_lazy("mutate", "cmd_unset"))
 
     p_get = sub.add_parser("get", help="Copy a secret to clipboard (-c) or print with --print on TTY")

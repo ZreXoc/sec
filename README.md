@@ -153,7 +153,7 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | `sec init [--force]` | Create `age` keypair, `.sops.yaml`, and starter encrypted file |
 | `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
 | `sec set <group> <KEY> [-m "comment"] [-e TIME]` | Add or rotate a key, comment, or expiry (`sec ls` shows `(11h59min)` / `(expired)`; expired keys stay stored but are skipped during env injection) |
-| `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
+| `sec unset <group> <KEY> \| --expired [group] [--dry-run] [-y]` | Remove one key (or `group.KEY`) or batch-prune expired keys and clean empty groups/links |
 | `sec link [<group> [<targets...>]] \| -d <group> [<targets...>]` | Link keys or groups into a composite group without duplicating values |
 | `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
 | `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |

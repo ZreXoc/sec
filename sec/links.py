@@ -178,22 +178,22 @@ def clear_group_links(sec_file: os.PathLike[str] | str, group: str) -> bool:
     )
 
 
-def prune_dangling_links_for_unset(
+def prune_dangling_links(
     sec_file: os.PathLike[str] | str,
-    group: str,
-    key: str,
+    removed_keys: list[tuple[str, str]],
     groups: dict[str, dict[str, str]],
     links: dict[str, list[str]],
 ) -> list[tuple[str, list[str]]]:
-    """Remove links invalidated by unsetting `group`.`key` and return (group, removed) pairs."""
+    """Remove links invalidated by unsetting `removed_keys` and return (group, removed) pairs."""
     if not links:
         return []
 
     remaining_groups = {g: dict(m) for g, m in groups.items()}
-    if group in remaining_groups:
-        remaining_groups[group].pop(key, None)
-        if not remaining_groups[group]:
-            del remaining_groups[group]
+    for group, key in removed_keys:
+        if group in remaining_groups:
+            remaining_groups[group].pop(key, None)
+            if not remaining_groups[group]:
+                del remaining_groups[group]
 
     remaining_links = {g: list(t) for g, t in links.items()}
     changed = True

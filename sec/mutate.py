@@ -6,6 +6,7 @@ import os
 import sys
 
 from .common import (
+    EXPIRES_SECTION,
     GROUP_RE,
     IMPORT_LINE_RE,
     KEY_RE,
@@ -18,6 +19,7 @@ from .common import (
 )
 from .expiry import (
     clear_key_expiry,
+    is_expired_iso,
     parse_expires_spec,
     set_key_expiry,
     warn_if_rotated_key_expired,
@@ -26,7 +28,7 @@ from .links import (
     clear_group_links,
     expand_group_targets,
     find_link_cycle,
-    prune_dangling_links_for_unset,
+    prune_dangling_links,
     set_group_links,
 )
 from .store import decrypt_all, parse_yaml_meta
@@ -227,14 +229,132 @@ def cmd_set(args) -> int:
     return 0
 
 
-def cmd_unset(args) -> int:
-    import json
+def _sops_unset(
+    sec_file: os.PathLike[str] | str,
+    index_expr: str,
+    label: str,
+) -> None:
+    """Remove an encrypted entry or section from `sec_file` via `sops unset`."""
     import subprocess
 
-    sec_file = get_sec_file()
-    group = args.group
-    key = args.key
+    proc = subprocess.run(
+        ["sops", "unset", str(sec_file), index_expr],
+        env=sops_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
+        die(f"failed to remove {label}: {err}")
 
+
+def _cmd_unset_expired(args) -> int:
+    """Batch-remove expired keys, optionally scoped to one group."""
+    import json
+    from datetime import datetime, timezone
+
+    if args.key is not None:
+        die("cannot specify KEY with --expired (expected: sec unset --expired [group])", code=2)
+
+    scope_group = args.group
+    if scope_group is not None:
+        if not VALID_GROUP_RE.match(scope_group):
+            die(f"invalid group name: {scope_group!r}")
+        if scope_group in RESERVED_GROUPS:
+            die(f"reserved group name: {scope_group!r}")
+
+    sec_file = get_sec_file()
+    groups, _, expires, links = decrypt_all(sec_file)
+
+    if scope_group is not None and scope_group not in groups and scope_group not in links:
+        die(f"unknown group: {scope_group}")
+
+    now_utc = datetime.now(timezone.utc)
+    target_groups = [scope_group] if scope_group is not None else list(groups.keys())
+    expired_targets: list[tuple[str, str, str]] = []
+    for grp in target_groups:
+        for k in groups.get(grp, ()):
+            if k in expires and is_expired_iso(expires[k], now_utc):
+                expired_targets.append((grp, k, expires[k]))
+
+    if not expired_targets:
+        if scope_group is not None:
+            print(f"No expired keys found in group '{scope_group}'.")
+        else:
+            print("No expired keys found.")
+        return 0
+
+    if args.dry_run:
+        print(f"Would remove {len(expired_targets)} expired key(s):")
+        for grp, k, exp_iso in expired_targets:
+            print(f"  {grp}.{k}  (expired: {exp_iso})")
+        return 0
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            die(
+                "refusing to remove expired keys without -y/--yes in non-interactive mode (use --dry-run to preview)",
+                code=2,
+            )
+        print(f"Expired keys to remove ({len(expired_targets)}):")
+        for grp, k, exp_iso in expired_targets:
+            print(f"  {grp}.{k}  (expired: {exp_iso})")
+        try:
+            answer = input(f"Remove {len(expired_targets)} expired key(s)? [y/N]: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            return 1
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+
+    by_group: dict[str, list[str]] = {}
+    for grp, k, _ in expired_targets:
+        by_group.setdefault(grp, []).append(k)
+
+    for grp, grp_keys in by_group.items():
+        if len(grp_keys) == len(groups[grp]):
+            _sops_unset(sec_file, f"[{json.dumps(grp)}]", grp)
+        else:
+            for k in grp_keys:
+                _sops_unset(sec_file, f"[{json.dumps(grp)}][{json.dumps(k)}]", f"{grp}.{k}")
+
+    removed_key_names = {k for _, k, _ in expired_targets}
+    if expires and set(expires.keys()).issubset(removed_key_names):
+        _sops_unset(sec_file, f"[{json.dumps(EXPIRES_SECTION)}]", EXPIRES_SECTION)
+    else:
+        for _, k, _ in expired_targets:
+            clear_key_expiry(sec_file, k)
+
+    removed_pairs = [(grp, k) for grp, k, _ in expired_targets]
+    pruned = prune_dangling_links(sec_file, removed_pairs, groups, links)
+
+    print(
+        f"Removed {len(removed_pairs)} expired key(s): "
+        + ", ".join(f"{g}.{k}" for g, k in removed_pairs)
+    )
+    for src_grp, removed in pruned:
+        print(f"Pruned dangling link(s) from {src_grp}: {', '.join(removed)}")
+    return 0
+
+
+def cmd_unset(args) -> int:
+    import json
+
+    if args.expired:
+        return _cmd_unset_expired(args)
+    if args.dry_run or args.yes:
+        die("--dry-run and -y/--yes require --expired", code=2)
+
+    if args.group and args.key is None and "." in args.group:
+        group, key = args.group.split(".", 1)
+    elif args.group and args.key is not None:
+        group = args.group
+        key = args.key
+    else:
+        die("usage: sec unset <group> <KEY> (or sec unset --expired [group])", code=2)
+
+    sec_file = get_sec_file()
     if not VALID_GROUP_RE.match(group):
         die(f"invalid group name: {group!r}")
     if not VALID_KEY_RE.match(key):
@@ -249,21 +369,13 @@ def cmd_unset(args) -> int:
     else:
         index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
 
-    proc = subprocess.run(
-        ["sops", "unset", str(sec_file), index_expr],
-        env=sops_env(),
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
-        die(f"failed to remove {group}.{key}: {err}")
+    _sops_unset(sec_file, index_expr, f"{group}.{key}")
 
     if key in expires:
         clear_key_expiry(sec_file, key)
 
     print(f"Removed {group}.{key}")
-    pruned = prune_dangling_links_for_unset(sec_file, group, key, groups, links)
+    pruned = prune_dangling_links(sec_file, [(group, key)], groups, links)
     for src_grp, removed in pruned:
         print(f"Pruned dangling link(s) from {src_grp}: {', '.join(removed)}")
     return 0

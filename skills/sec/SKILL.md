@@ -60,7 +60,7 @@ Use `sec` to inspect available secret names, inject only the required credential
 - **First-time setup**: `sec init` (creates `age` keypair, `.sops.yaml`, and starter encrypted file)
 - **Bulk import**: `sec import <group> <file> [--dry-run] [--keys K1,K2] [--overwrite]`
 - **Set or rotate one key**: `sec set <group> <KEY> [-m "comment"] [-e 12h]` (prompts without echo, or reads from `stdin`; omit value with `-m`/`-e` on an existing key to update/clear only its comment or expiration; expired keys stay stored as `(expired)` in `sec ls` and are skipped during env injection)
-- **Remove a key**: `sec unset <group> <KEY>`
+- **Remove keys**: `sec unset <group> <KEY>` (or `group.KEY`), or batch-prune expired keys with `sec unset --expired [group] [--dry-run] [-y]` (automatically cleans `_sec_expires`, empty groups, and dangling `_sec_links`)
 - **Link keys or groups without duplicating secrets**: `sec link <group> <target> [<target>...]`, `sec link [group]`, `sec link -d <group> [<targets...>]` (accepts `group`, bare `KEY`, or `group.KEY`; rejects cycles and propagates value rotation and expiry)
 - **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
 - **Copy one value to clipboard**: `sec get -c [--ttl N] <KEY>` (clears after `N` seconds if unchanged)
