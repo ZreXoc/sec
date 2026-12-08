@@ -18,11 +18,17 @@ def _lazy(module_name: str, func_name: str):
 def build_parser():
     import argparse
 
-    from .common import default_shim_bin_dir
+    from .common import VERSION, default_shim_bin_dir
 
     parser = argparse.ArgumentParser(
         prog="sec",
         description="Manage encrypted sops/age environment variables and inject them per command.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

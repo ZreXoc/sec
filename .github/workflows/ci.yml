@@ -47,19 +47,33 @@ jobs:
       - name: Test install.sh
         run: |
           ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill
+          /tmp/sec-bin/sec --version
           /tmp/sec-bin/sec --help
           test -f /tmp/sec-skill/SKILL.md
           ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill --uninstall
 
           XDG_DATA_HOME=/tmp/sec-data ./install.sh --copy --bin-dir /tmp/sec-bin-copy --no-skill
-          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec --help
+          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec --version
           XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec hook zsh >/dev/null
           XDG_DATA_HOME=/tmp/sec-data ./install.sh --bin-dir /tmp/sec-bin-copy --no-skill --uninstall
           test ! -e /tmp/sec-data/sec/sec
+
+          mkdir -p /tmp/sec-pkg/sec-main
+          cp -R bin sec skills /tmp/sec-pkg/sec-main
+          tar -czf /tmp/sec-src.tar.gz -C /tmp/sec-pkg sec-main
+          rm -rf /tmp/sec-pkg
+          (cd /tmp && XDG_DATA_HOME=/tmp/sec-remote-data SEC_TARBALL_URL="file:///tmp/sec-src.tar.gz" bash -s -- --bin-dir /tmp/sec-remote-bin --skill-dir /tmp/sec-remote-skill) < install.sh
+          XDG_DATA_HOME=/tmp/sec-remote-data XDG_CACHE_HOME=/tmp/sec-remote-cache /tmp/sec-remote-bin/sec --version
+          test -f /tmp/sec-remote-skill/SKILL.md
+          (cd /tmp && XDG_DATA_HOME=/tmp/sec-remote-data bash -s -- --bin-dir /tmp/sec-remote-bin --skill-dir /tmp/sec-remote-skill --uninstall) < install.sh
+          test ! -e /tmp/sec-remote-bin/sec
+          test ! -e /tmp/sec-remote-data/sec
+          rm -rf /tmp/sec-src.tar.gz /tmp/sec-cache /tmp/sec-remote-cache
 
       - name: Lint shell scripts and test Python package install
         if: runner.os == 'Linux'
         run: |
           shellcheck bin/sec install.sh examples/wrapper.sh.example
           python3 -m pip install --no-deps .
+          sec --version
           sec --help

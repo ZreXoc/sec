@@ -25,7 +25,30 @@ $ sec use ops && sec clear    # 临时导出到当前 shell 并一键清除
 
 ## 安装
 
-### Git 克隆 + 软链（本地直接同步修改）
+### 一键安装（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash
+```
+
+会自动安装可执行入口到 `~/.local/bin/sec`、源码包到 `~/.local/share/sec/sec`、Agent Skill 到 `~/.agents/skills/sec`。可通过 `bash -s --` 透传参数：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.1.0 --no-skill
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
+```
+
+### PyPI / 包管理器安装
+
+```bash
+uv tool install sops-sec
+# 或
+pipx install sops-sec
+```
+
+也可以直接从 Git 安装：`uv tool install git+https://github.com/ZreXoc/sec`。
+
+### Git 克隆 + 软链（本地开发推荐）
 
 ```bash
 git clone https://github.com/ZreXoc/sec.git
@@ -33,15 +56,7 @@ cd sec
 ./install.sh
 ```
 
-常用参数：`--copy`、`--bin-dir DIR`、`--skill-dir DIR`、`--no-skill`、`--uninstall`。
-
-### 包管理器安装
-
-```bash
-uv tool install git+https://github.com/ZreXoc/sec
-# 或
-pipx install git+https://github.com/ZreXoc/sec
-```
+常用参数：`--copy`、`--bin-dir DIR`、`--skill-dir DIR`、`--ref REF`、`--no-skill`、`--uninstall`。
 
 ### Agent Skill
 

@@ -25,7 +25,30 @@ $ sec use ops && sec clear    # temporary export into current shell, then unset
 
 ## Install
 
-### Git + symlink (recommended for local editing)
+### One-line install (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash
+```
+
+Installs `sec` to `~/.local/bin/sec`, package files to `~/.local/share/sec/sec`, and the agent skill to `~/.agents/skills/sec`. Pass options after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.1.0 --no-skill
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
+```
+
+### PyPI / Git package install
+
+```bash
+uv tool install sops-sec
+# or
+pipx install sops-sec
+```
+
+Or install directly from Git: `uv tool install git+https://github.com/ZreXoc/sec`.
+
+### Git + symlink (for local development)
 
 ```bash
 git clone https://github.com/ZreXoc/sec.git
@@ -33,15 +56,7 @@ cd sec
 ./install.sh
 ```
 
-Options: `--copy`, `--bin-dir DIR`, `--skill-dir DIR`, `--no-skill`, `--uninstall`.
-
-### Package install
-
-```bash
-uv tool install git+https://github.com/ZreXoc/sec
-# or
-pipx install git+https://github.com/ZreXoc/sec
-```
+Options: `--copy`, `--bin-dir DIR`, `--skill-dir DIR`, `--ref REF`, `--no-skill`, `--uninstall`.
 
 ### Agent Skill
 
