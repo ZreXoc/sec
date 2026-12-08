@@ -145,6 +145,19 @@ def build_parser():
     p_import.add_argument("--overwrite", action="store_true", help="Overwrite existing keys in the target group")
     p_import.set_defaults(func=_lazy("mutate", "cmd_import"))
 
+    p_link = sub.add_parser("link", help="List, add, or remove group/key link references")
+    p_link.add_argument("group", nargs="?", help="Composite/target group name")
+    p_link.add_argument("targets", nargs="*", help="Link targets: group, KEY, or group.KEY")
+    p_link.add_argument(
+        "-d",
+        "--rm",
+        "--remove",
+        action="store_true",
+        dest="remove",
+        help="Remove specified links (or clear all links for group)",
+    )
+    p_link.set_defaults(func=_lazy("mutate", "cmd_link"))
+
     p_check = sub.add_parser("check", help="Validate key permissions, encryption, and metadata consistency")
     p_check.set_defaults(func=_lazy("store", "cmd_check"))
 

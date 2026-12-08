@@ -85,6 +85,18 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 命令内引用 `$VAR` 时需放在单引号 `sh -c '...'` 中，让变量在 `sec run` 注入后的子进程内展开。
 
+### 组合分组与跨组链接（`sec link`）
+
+无需复制同一份密钥值，即可把指定键或整组内容链接到目标分组，源头轮换或过期都会自动同步：
+
+```bash
+sec link worker app.SEARCH_API_KEY       # 仅将单个密钥（也可简写 KEY）链接到 worker
+sec link worker llm                      # 递归继承另一个分组的所有密钥
+sec ls worker                            # 查看链接条目、过期状态与注释
+sec run worker -- my-agent               # 运行时自动展开并按需注入
+sec link -d worker app.SEARCH_API_KEY    # 移除指定链接（省略 target 清空整组链接）
+```
+
 ### CLI 封装与 Shell 自动包装
 
 在 `~/.local/bin/<tool>`（`$PATH` 中排在真实命令之前）生成可执行包装脚本。启动时会自动向后遍历 `$PATH` 找到真实二进制，只解出并注入 `<targets>`（同时剥离其余受管密钥），再 `exec` 替换为原进程——交互终端和 IDE、cron 等非交互环境都能生效：
@@ -142,6 +154,7 @@ eval "$(sec env llm)"
 | `sec ls [group] [--json] [--no-decrypt]` | 列出分组、键名与注释（不输出密钥值） |
 | `sec set <group> <KEY> [-m "注释"] [-e TIME]` | 新增或轮换密钥、注释与过期时间（`sec ls` 显示 `(11h59min)` / `(expired)`；过期后保留变量但不再注入环境变量） |
 | `sec unset <group> <KEY>` | 删除单个密钥（自动清理空分组） |
+| `sec link [<group> [<targets...>]] \| -d <group> [<targets...>]` | 将指定键或整组链接到目标分组（不重复存储密文值） |
 | `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
 | `sec edit` | 调用 `$EDITOR` 与 `sops` 直接编辑密文 |
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |

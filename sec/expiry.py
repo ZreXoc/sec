@@ -9,9 +9,10 @@ import sys
 from .common import (
     DURATION_TOKEN_RE,
     EXPIRES_SECTION,
-    GROUP_RE,
-    KEY_RE,
+    clear_section_entry,
     die,
+    parse_raw_section_keys,
+    set_section_entry,
     sops_env,
 )
 
@@ -136,75 +137,26 @@ def filter_expired_selected(
 
 def parse_raw_expiry_keys(sec_file: os.PathLike[str] | str) -> set[str]:
     """Return key names currently listed under `_sec_expires` without decrypting values."""
-    keys: set[str] = set()
-    in_expires = False
-    with open(sec_file, "r", encoding="utf-8") as handle:
-        content = handle.read()
-    for raw_line in content.splitlines():
-        if raw_line.rstrip() == "sops:":
-            break
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not raw_line[0].isspace():
-            m_grp = GROUP_RE.match(raw_line)
-            in_expires = bool(m_grp and m_grp.group(1) == EXPIRES_SECTION)
-            continue
-        if in_expires:
-            m_key = KEY_RE.match(raw_line)
-            if m_key:
-                key = m_key.group(1) or m_key.group(2) or m_key.group(3)
-                keys.add(key)
-    return keys
+    return parse_raw_section_keys(sec_file, EXPIRES_SECTION)
 
 
 def set_key_expiry(sec_file: os.PathLike[str] | str, key: str, iso_utc: str) -> None:
-    import json
-    import subprocess
-
-    expiry_keys = parse_raw_expiry_keys(sec_file)
-    if expiry_keys:
-        index_expr = f"[{json.dumps(EXPIRES_SECTION)}][{json.dumps(key)}]"
-        stdin_payload = json.dumps(iso_utc)
-    else:
-        index_expr = f"[{json.dumps(EXPIRES_SECTION)}]"
-        stdin_payload = json.dumps({key: iso_utc})
-
-    proc = subprocess.run(
-        ["sops", "set", "--value-stdin", str(sec_file), index_expr],
-        input=stdin_payload,
-        env=sops_env(),
-        capture_output=True,
-        text=True,
+    set_section_entry(
+        sec_file,
+        EXPIRES_SECTION,
+        key,
+        iso_utc,
+        err_label=f"expiration for {key}",
     )
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
-        die(f"failed to set expiration for {key}: {err}")
 
 
 def clear_key_expiry(sec_file: os.PathLike[str] | str, key: str) -> bool:
-    import json
-    import subprocess
-
-    expiry_keys = parse_raw_expiry_keys(sec_file)
-    if key not in expiry_keys:
-        return False
-
-    if len(expiry_keys) == 1:
-        index_expr = f"[{json.dumps(EXPIRES_SECTION)}]"
-    else:
-        index_expr = f"[{json.dumps(EXPIRES_SECTION)}][{json.dumps(key)}]"
-
-    proc = subprocess.run(
-        ["sops", "unset", str(sec_file), index_expr],
-        env=sops_env(),
-        capture_output=True,
-        text=True,
+    return clear_section_entry(
+        sec_file,
+        EXPIRES_SECTION,
+        key,
+        err_label=f"expiration for {key}",
     )
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
-        die(f"failed to clear expiration for {key}: {err}")
-    return True
 
 
 def warn_if_rotated_key_expired(

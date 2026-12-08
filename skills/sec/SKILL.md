@@ -61,6 +61,7 @@ Use `sec` to inspect available secret names, inject only the required credential
 - **Bulk import**: `sec import <group> <file> [--dry-run] [--keys K1,K2] [--overwrite]`
 - **Set or rotate one key**: `sec set <group> <KEY> [-m "comment"] [-e 12h]` (prompts without echo, or reads from `stdin`; omit value with `-m`/`-e` on an existing key to update/clear only its comment or expiration; expired keys stay stored as `(expired)` in `sec ls` and are skipped during env injection)
 - **Remove a key**: `sec unset <group> <KEY>`
+- **Link keys or groups without duplicating secrets**: `sec link <group> <target> [<target>...]`, `sec link [group]`, `sec link -d <group> [<targets...>]` (accepts `group`, bare `KEY`, or `group.KEY`; rejects cycles and propagates value rotation and expiry)
 - **Edit interactively**: `sec edit` (opens decrypted YAML in `$EDITOR` and re-encrypts on save)
 - **Copy one value to clipboard**: `sec get -c [--ttl N] <KEY>` (clears after `N` seconds if unchanged)
 - **Manage CLI wrapper shims**: `sec shim <tool> <targets>`, `sec shim`, `sec shim -d <tool>`

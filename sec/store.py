@@ -11,10 +11,13 @@ from .common import (
     EXPIRES_SECTION,
     GROUP_RE,
     KEY_RE,
+    LINKS_SECTION,
     RESERVED_GROUPS,
+    SECTION_KV_RE,
     die,
     get_age_key_file,
     get_sec_file,
+    parse_raw_section_keys,
     sops_env,
 )
 from .expiry import (
@@ -22,6 +25,11 @@ from .expiry import (
     is_expired_iso,
     parse_iso_utc,
     parse_raw_expiry_keys,
+)
+from .links import (
+    expand_group_targets,
+    find_link_errors,
+    parse_link_value,
 )
 
 
@@ -76,12 +84,22 @@ def generate_age_keypair(age_key_file) -> None:
     os.chmod(age_key_file, 0o600)
 
 
-def parse_yaml_meta_and_expires_text(
+def _unquote_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and (
+        (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+    ):
+        return val[1:-1]
+    return val
+
+
+def parse_yaml_meta_and_extras_text(
     text: str,
-) -> tuple[dict[str, list[tuple[str, str]]], dict[str, str]]:
-    """Extract group metadata (excluding reserved sections) and plaintext expiry timestamps."""
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, str], dict[str, list[str]]]:
+    """Extract group metadata (excluding reserved sections), plaintext expirations, and plaintext links."""
     meta: dict[str, list[tuple[str, str]]] = {}
     expires: dict[str, str] = {}
+    links: dict[str, list[str]] = {}
     current_group: str | None = None
     pending_comments: list[str] = []
 
@@ -96,7 +114,7 @@ def parse_yaml_meta_and_expires_text(
             comment_text = stripped.lstrip("#").strip()
             if (
                 current_group is not None
-                and current_group != EXPIRES_SECTION
+                and current_group not in (EXPIRES_SECTION, LINKS_SECTION)
                 and comment_text
                 and not comment_text.startswith("ENC[")
             ):
@@ -110,26 +128,30 @@ def parse_yaml_meta_and_expires_text(
                 current_group = m_grp.group(1)
                 if current_group == "sops":
                     break
-                if current_group != EXPIRES_SECTION:
+                if current_group not in (EXPIRES_SECTION, LINKS_SECTION):
                     meta.setdefault(current_group, [])
             else:
                 current_group = None
             pending_comments.clear()
             continue
 
-        # Indented key inside reserved expiration section or user group
+        # Indented entry inside reserved metadata sections or user group
         if current_group == EXPIRES_SECTION:
             m_exp = EXPIRES_LINE_RE.match(raw_line)
             if m_exp:
                 exp_key = m_exp.group(1) or m_exp.group(2) or m_exp.group(3)
-                exp_val = m_exp.group(4).strip()
-                if len(exp_val) >= 2 and (
-                    (exp_val[0] == '"' and exp_val[-1] == '"')
-                    or (exp_val[0] == "'" and exp_val[-1] == "'")
-                ):
-                    exp_val = exp_val[1:-1]
+                exp_val = _unquote_yaml_scalar(m_exp.group(4))
                 if exp_val and not exp_val.startswith("ENC["):
                     expires[exp_key] = exp_val
+            continue
+
+        if current_group == LINKS_SECTION:
+            m_lnk = SECTION_KV_RE.match(raw_line)
+            if m_lnk:
+                lnk_grp = m_lnk.group(1) or m_lnk.group(2) or m_lnk.group(3)
+                lnk_val = _unquote_yaml_scalar(m_lnk.group(4))
+                if not lnk_val.startswith("ENC["):
+                    links[lnk_grp] = parse_link_value(lnk_val)
             continue
 
         if current_group is not None:
@@ -140,12 +162,12 @@ def parse_yaml_meta_and_expires_text(
                 meta[current_group].append((key, desc))
                 pending_comments.clear()
 
-    return meta, expires
+    return meta, expires, links
 
 
 def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
     """Extract group names, key names, and non-ENC comments from YAML text (ignores values)."""
-    return parse_yaml_meta_and_expires_text(text)[0]
+    return parse_yaml_meta_and_extras_text(text)[0]
 
 
 def parse_yaml_meta(path) -> dict[str, list[tuple[str, str]]]:
@@ -157,7 +179,12 @@ def parse_yaml_meta(path) -> dict[str, list[tuple[str, str]]]:
 
 def decrypt_all(
     sec_file: os.PathLike[str] | str,
-) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, str]], dict[str, str]]:
+) -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, tuple[str, str]],
+    dict[str, str],
+    dict[str, list[str]],
+]:
     import json
     import shutil
     import subprocess
@@ -188,6 +215,7 @@ def decrypt_all(
     groups: dict[str, dict[str, str]] = {}
     flat: dict[str, tuple[str, str]] = {}
     expires: dict[str, str] = {}
+    links: dict[str, list[str]] = {}
 
     if EXPIRES_SECTION in raw_data:
         raw_exp = raw_data[EXPIRES_SECTION]
@@ -195,6 +223,13 @@ def decrypt_all(
             die(f"reserved section '{EXPIRES_SECTION}' must map key names to timestamps")
         for ek, ev in raw_exp.items():
             expires[str(ek)] = "" if ev is None else str(ev)
+
+    if LINKS_SECTION in raw_data:
+        raw_links = raw_data[LINKS_SECTION]
+        if not isinstance(raw_links, dict):
+            die(f"reserved section '{LINKS_SECTION}' must map group names to link targets")
+        for lg, lv in raw_links.items():
+            links[str(lg)] = parse_link_value("" if lv is None else str(lv))
 
     for group, mapping in raw_data.items():
         if group in RESERVED_GROUPS:
@@ -212,18 +247,20 @@ def decrypt_all(
             flat[key] = (group, val)
         groups[group] = gmap
 
-    return groups, flat, expires
+    return groups, flat, expires, links
 
 
 def resolve_targets(
     spec: str,
     groups: dict[str, dict[str, str]],
     flat: dict[str, tuple[str, str]],
+    links: dict[str, list[str]] | None = None,
 ) -> dict[str, str]:
     tokens = [tok.strip() for tok in spec.split(",")]
     if not spec.strip() or any(not tok for tok in tokens):
         die(f"invalid target specification: {spec!r}")
 
+    active_links = links or {}
     selected: dict[str, str] = {}
     for tok in tokens:
         if tok == "all":
@@ -231,11 +268,17 @@ def resolve_targets(
                 selected.update(gmap)
         elif "." in tok:
             group, key = tok.split(".", 1)
-            if group not in groups or key not in groups[group]:
+            if group in groups and key in groups[group]:
+                selected[key] = groups[group][key]
+            elif group in active_links:
+                expanded = expand_group_targets(group, groups, active_links)
+                if key not in expanded:
+                    die(f"unknown secret target: {tok}")
+                selected[key] = expanded[key]
+            else:
                 die(f"unknown secret target: {tok}")
-            selected[key] = groups[group][key]
-        elif tok in groups:
-            selected.update(groups[tok])
+        elif tok in groups or tok in active_links:
+            selected.update(expand_group_targets(tok, groups, active_links))
         elif tok in flat:
             _, val = flat[tok]
             selected[tok] = val
@@ -248,6 +291,8 @@ def resolve_targets(
 def resolve_meta_keys(
     spec: str,
     meta: dict[str, list[tuple[str, str]]],
+    links: dict[str, list[str]] | None = None,
+    link_groups: set[str] | None = None,
 ) -> list[str]:
     tokens = [tok.strip() for tok in spec.split(",")]
     if not spec.strip() or any(not tok for tok in tokens):
@@ -257,6 +302,13 @@ def resolve_meta_keys(
         grp: [k for k, _ in items] for grp, items in meta.items()
     }
     flat_keys: set[str] = {k for keys in group_keys.values() for k in keys}
+    active_links = links or {}
+    raw_link_set = link_groups or set()
+    meta_map = (
+        {grp: {k: k for k in keys} for grp, keys in group_keys.items()}
+        if active_links
+        else {}
+    )
 
     selected: list[str] = []
     for tok in tokens:
@@ -265,11 +317,24 @@ def resolve_meta_keys(
                 selected.extend(keys)
         elif "." in tok:
             group, key = tok.split(".", 1)
-            if group not in group_keys or key not in group_keys[group]:
+            if group in group_keys and key in group_keys[group]:
+                selected.append(key)
+            elif group in active_links:
+                expanded = expand_group_targets(group, meta_map, active_links)
+                if key not in expanded:
+                    die(f"unknown secret target: {tok}")
+                selected.append(key)
+            elif group in raw_link_set and key in flat_keys:
+                selected.append(key)
+            else:
                 die(f"unknown secret target: {tok}")
-            selected.append(key)
-        elif tok in group_keys:
-            selected.extend(group_keys[tok])
+        elif tok in group_keys or tok in active_links:
+            if active_links:
+                selected.extend(expand_group_targets(tok, meta_map, active_links).keys())
+            else:
+                selected.extend(group_keys[tok])
+        elif tok in raw_link_set:
+            continue
         elif tok in flat_keys:
             selected.append(tok)
         else:
@@ -406,6 +471,8 @@ def cmd_ls(args) -> int:
 
     meta: dict[str, list[tuple[str, str]]] | None = None
     expires: dict[str, str] = {}
+    links: dict[str, list[str]] = {}
+    decrypted_extras = False
     if (
         not args.no_decrypt
         and shutil.which("sops")
@@ -418,15 +485,23 @@ def cmd_ls(args) -> int:
             text=True,
         )
         if proc.returncode == 0:
-            meta, expires = parse_yaml_meta_and_expires_text(proc.stdout)
+            meta, expires, links = parse_yaml_meta_and_extras_text(proc.stdout)
+            decrypted_extras = True
 
     if meta is None:
         meta = parse_yaml_meta(sec_file)
 
+    raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+    all_groups = list(
+        dict.fromkeys([*meta.keys(), *links.keys(), *raw_link_groups])
+    )
+
     if args.group:
-        if args.group not in meta:
+        if args.group not in all_groups:
             die(f"unknown group: {args.group}")
-        meta = {args.group: meta[args.group]}
+        display_groups = [args.group]
+    else:
+        display_groups = all_groups
 
     now_utc = None
     if expires:
@@ -436,46 +511,65 @@ def cmd_ls(args) -> int:
 
     if args.json:
         groups_payload: dict[str, list[dict[str, object]]] = {}
-        for grp, items in meta.items():
+        links_payload: dict[str, list[str]] = {}
+        for grp in display_groups:
             grp_entries: list[dict[str, object]] = []
-            for k, desc in items:
+            for k, desc in meta.get(grp, []):
                 entry: dict[str, object] = {"key": k, "description": desc}
                 if k in expires and now_utc is not None:
                     entry["expires_at"] = expires[k]
                     entry["expired"] = is_expired_iso(expires[k], now_utc)
                 grp_entries.append(entry)
             groups_payload[grp] = grp_entries
-        payload = {"file": str(sec_file), "groups": groups_payload}
+            if grp in links:
+                links_payload[grp] = links[grp]
+        payload: dict[str, object] = {
+            "file": str(sec_file),
+            "groups": groups_payload,
+            "links": links_payload,
+        }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
-    for idx, (grp, items) in enumerate(meta.items()):
+    key_desc = {k: desc for items in meta.values() for k, desc in items}
+    for idx, grp in enumerate(display_groups):
         if idx > 0:
             print()
         print(f"[{grp}]")
-        if not items:
-            print("  (empty)")
+        items = meta.get(grp, [])
+        grp_links = links.get(grp, [])
+        if not items and not grp_links:
+            if not decrypted_extras and grp in raw_link_groups:
+                print("  (encrypted links)")
+            else:
+                print("  (empty)")
             continue
-        width = max(len(k) for k, _ in items)
-        tags: dict[str, str] = {}
-        if now_utc is not None:
-            for k, _ in items:
-                if k in expires:
-                    tags[k] = format_expiry_tag(expires[k], now_utc)[0]
-        tag_width = max((len(t) for t in tags.values()), default=0)
+        rows: list[tuple[str, str, str]] = []
         for k, desc in items:
-            tag = tags.get(k, "")
+            tag = format_expiry_tag(expires[k], now_utc)[0] if (now_utc is not None and k in expires) else ""
+            rows.append((k, tag, desc))
+        for tok in grp_links:
+            if "." in tok:
+                _, t_key = tok.split(".", 1)
+                tag = format_expiry_tag(expires[t_key], now_utc)[0] if (now_utc is not None and t_key in expires) else ""
+                desc = key_desc.get(t_key, "")
+                rows.append((f"-> {tok}", tag, desc))
+            else:
+                rows.append((f"-> {tok}", "(group)", ""))
+        width = max(len(label) for label, _, _ in rows)
+        tag_width = max((len(tag) for _, tag, _ in rows), default=0)
+        for label, tag, desc in rows:
             if tag_width > 0:
                 if desc:
-                    print(f"  {k:<{width}}  {tag:<{tag_width}}  # {desc}")
+                    print(f"  {label:<{width}}  {tag:<{tag_width}}  # {desc}")
                 elif tag:
-                    print(f"  {k:<{width}}  {tag}")
+                    print(f"  {label:<{width}}  {tag}")
                 else:
-                    print(f"  {k}")
+                    print(f"  {label}")
             elif desc:
-                print(f"  {k:<{width}}  # {desc}")
+                print(f"  {label:<{width}}  # {desc}")
             else:
-                print(f"  {k}")
+                print(f"  {label}")
     return 0
 
 
@@ -526,7 +620,7 @@ def cmd_check(_args) -> int:
         return 1
 
     meta = parse_yaml_meta(sec_file)
-    groups, flat, expires = decrypt_all(sec_file)
+    groups, flat, expires, links = decrypt_all(sec_file)
 
     for grp, mapping in groups.items():
         for k, v in mapping.items():
@@ -552,6 +646,14 @@ def cmd_check(_args) -> int:
             f"plaintext expiry keys {sorted(raw_exp_keys)} != decrypted expiry keys {sorted(expires.keys())}"
         )
 
+    raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+    if raw_link_groups != set(links.keys()):
+        errors.append(
+            f"plaintext link groups {sorted(raw_link_groups)} != decrypted link groups {sorted(links.keys())}"
+        )
+
+    errors.extend(find_link_errors(groups, links))
+
     expired_count = 0
     if expires:
         from datetime import datetime, timezone
@@ -570,6 +672,7 @@ def cmd_check(_args) -> int:
             print(f"sec check: ERROR: {err}", file=sys.stderr)
         return 1
 
+    links_part = f", {len(links)} linked" if links else ""
     suffix = f" ({expired_count} expired)" if expired_count else ""
-    print(f"OK: {len(groups)} groups, {len(flat)} keys{suffix}")
+    print(f"OK: {len(groups)} groups, {len(flat)} keys{links_part}{suffix}")
     return 0

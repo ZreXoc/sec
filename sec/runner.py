@@ -6,7 +6,14 @@ import os
 import re
 import sys
 
-from .common import DEFAULT_SEC_FILE_STR, die, get_sec_file
+from .common import (
+    DEFAULT_SEC_FILE_STR,
+    LINKS_SECTION,
+    die,
+    get_age_key_file,
+    get_sec_file,
+    parse_raw_section_keys,
+)
 from .expiry import filter_expired_selected
 from .store import (
     build_scoped_env,
@@ -98,8 +105,8 @@ def cmd_run(args) -> int:
 
     cmd = split_run_command(args.cmd)
     sec_file = get_sec_file()
-    groups, flat, expires = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(args.targets, groups, flat), expires)
+    groups, flat, expires, links = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(args.targets, groups, flat, links), expires)
 
     child_env = build_scoped_env(flat, selected)
     regex, repl_map, max_pat_len = build_redactor(selected)
@@ -150,8 +157,8 @@ def cmd_run(args) -> int:
 def run_exec(targets: str, raw_cmd: list[str]) -> int:
     cmd = split_run_command(raw_cmd)
     sec_file = os.path.expanduser(os.environ.get("SEC_FILE") or DEFAULT_SEC_FILE_STR)
-    groups, flat, expires = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(targets, groups, flat), expires)
+    groups, flat, expires, links = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(targets, groups, flat, links), expires)
 
     child_env = build_scoped_env(flat, selected)
     try:
@@ -173,9 +180,19 @@ def cmd_env(args) -> int:
     sec_file = get_sec_file()
 
     if args.unset:
+        import shutil
+
         spec = ",".join(args.targets) if args.targets else "all"
         meta = parse_yaml_meta(sec_file)
-        keys = resolve_meta_keys(spec, meta)
+        raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+        links: dict[str, list[str]] | None = None
+        if (
+            raw_link_groups
+            and shutil.which("sops")
+            and ("SOPS_AGE_KEY" in os.environ or get_age_key_file().exists())
+        ):
+            _, _, _, links = decrypt_all(sec_file)
+        keys = resolve_meta_keys(spec, meta, links=links, link_groups=raw_link_groups)
         if keys:
             print("unset " + " ".join(shlex.quote(k) for k in keys))
         if sys.stdout.isatty():
@@ -205,8 +222,8 @@ def cmd_env(args) -> int:
         die("missing targets (expected: sec env [--export|--unset] <group|KEY,...>)")
 
     spec = ",".join(args.targets)
-    groups, flat, expires = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat), expires)
+    groups, flat, expires, links = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat, links), expires)
 
     for key, val in selected.items():
         print(f"export {key}={shlex.quote(val)}")
@@ -231,8 +248,8 @@ def cmd_env(args) -> int:
 def cmd_shell(args) -> int:
     spec = ",".join(args.targets)
     sec_file = get_sec_file()
-    groups, flat, expires = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat), expires)
+    groups, flat, expires, links = decrypt_all(sec_file)
+    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat, links), expires)
 
     child_env = build_scoped_env(flat, selected)
     child_env["SEC_SHELL"] = spec

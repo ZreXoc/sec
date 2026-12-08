@@ -85,6 +85,18 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 
 Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variable expansion happens in the child process after `sec run` injects the secret.
 
+### Composite Groups (`sec link`)
+
+Share individual keys or whole groups across scopes without duplicating values:
+
+```bash
+sec link worker app.SEARCH_API_KEY      # link one key (or bare KEY) into worker
+sec link worker llm                      # inherit another group recursively
+sec ls worker                            # view linked targets and expiry/comments
+sec run worker -- my-agent               # injects resolved targets automatically
+sec link -d worker app.SEARCH_API_KEY    # remove a link (-d worker clears all)
+```
+
 ### CLI Shims & Shell Wrappers
 
 Wrap a CLI via `$PATH` by generating an executable shim in `~/.local/bin/<tool>` (placed ahead of the real binary). When invoked, the shim resolves the real binary further down `$PATH`, decrypts and injects only `<targets>` (scrubbing unrelated managed keys), and `exec`s into it — working in both interactive shells and non-interactive runners:
@@ -142,6 +154,7 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
 | `sec set <group> <KEY> [-m "comment"] [-e TIME]` | Add or rotate a key, comment, or expiry (`sec ls` shows `(11h59min)` / `(expired)`; expired keys stay stored but are skipped during env injection) |
 | `sec unset <group> <KEY>` | Remove a key (and empty parent group) |
+| `sec link [<group> [<targets...>]] \| -d <group> [<targets...>]` | Link keys or groups into a composite group without duplicating values |
 | `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
 | `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |

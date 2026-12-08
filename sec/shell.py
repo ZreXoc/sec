@@ -8,12 +8,14 @@ import sys
 from .common import (
     DEFAULT_AGE_KEY_FILE_STR,
     DEFAULT_SEC_FILE_STR,
+    LINKS_SECTION,
     SHIM_MARKER_RE,
     VALID_FUNC_RE,
     VALID_TOOL_RE,
     VALID_WRAP_TARGET_RE,
     die,
     get_sec_file,
+    parse_raw_section_keys,
 )
 from .expiry import filter_expired_selected
 from .store import (
@@ -91,7 +93,7 @@ def render_hook(shell: str, raw_wraps: list[str]) -> int:
 _sec_targets() {
   local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
   [[ -r "$_f" ]] || return 0
-  awk '/^sops:/{exit} /^_sec_expires:/{skip=1; next} /^[A-Za-z0-9_-]+:/{skip=0; sub(/:.*/,""); print; next} !skip && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+  awk '/^sops:/{exit} /^_sec_expires:/{sec=1; next} /^_sec_links:/{sec=2; next} /^[A-Za-z0-9_-]+:/{sec=0; sub(/:.*/,""); if(!seen[$0]++) print; next} sec==2 && /^  +["'\'']?[A-Za-z0-9_-]+["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); if(!seen[$0]++) print; next} sec==0 && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); if(!seen[$0]++) print}' "$_f" 2>/dev/null
 }
 
 _sec() {
@@ -101,6 +103,7 @@ _sec() {
     'ls:List groups, keys, and comments'
     'set:Set or rotate a key'
     'unset:Remove a key'
+    'link:Link keys or groups into a composite group'
     'edit:Edit encrypted file in $EDITOR'
     'get:Copy secret to clipboard'
     'run:Run command with scoped secrets and redaction'
@@ -125,7 +128,7 @@ _sec() {
         compadd -a targets
       fi
       ;;
-    run|exec|env|use|clear|shell|get|ls|list)
+    run|exec|env|use|clear|shell|get|ls|list|link)
       targets=(${(f)"$(_sec_targets)"})
       compadd -a targets
       ;;
@@ -141,7 +144,7 @@ fi"""
 _sec_targets() {
   local _f="${SEC_FILE:-$HOME/.config/secrets/env.sops.yaml}"
   [ -r "$_f" ] || return 0
-  awk '/^sops:/{exit} /^_sec_expires:/{skip=1; next} /^[A-Za-z0-9_-]+:/{skip=0; sub(/:.*/,""); print; next} !skip && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); print}' "$_f" 2>/dev/null
+  awk '/^sops:/{exit} /^_sec_expires:/{sec=1; next} /^_sec_links:/{sec=2; next} /^[A-Za-z0-9_-]+:/{sec=0; sub(/:.*/,""); if(!seen[$0]++) print; next} sec==2 && /^  +["'\'']?[A-Za-z0-9_-]+["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); if(!seen[$0]++) print; next} sec==0 && /^  +["'\'']?[A-Za-z_][A-Za-z0-9_]*["'\'']?:/{gsub(/^ +|["'\'']|:.*/,""); if(!seen[$0]++) print}' "$_f" 2>/dev/null
 }
 
 _sec_complete() {
@@ -149,7 +152,7 @@ _sec_complete() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   subcmd="${COMP_WORDS[1]:-}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "init ls set unset edit get run exec env hook use clear shell shim import check" -- "$cur") )
+    COMPREPLY=( $(compgen -W "init ls set unset link edit get run exec env hook use clear shell shim import check" -- "$cur") )
     return 0
   fi
   case "$subcmd" in
@@ -159,7 +162,7 @@ _sec_complete() {
         COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
       fi
       ;;
-    run|exec|env|use|clear|shell|get|ls|list)
+    run|exec|env|use|clear|shell|get|ls|list|link)
       targets="$(_sec_targets)"
       COMPREPLY=( $(compgen -W "$targets" -- "$cur") )
       ;;
@@ -281,8 +284,8 @@ def cmd_shim_exec(raw_args: list[str]) -> int:
     age_key_file = os.path.expanduser(os.environ.get("SOPS_AGE_KEY_FILE") or DEFAULT_AGE_KEY_FILE_STR)
     has_age = "SOPS_AGE_KEY" in os.environ or os.path.exists(age_key_file)
     if os.path.isfile(sec_file) and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
-        groups, flat, expires = decrypt_all(sec_file)
-        selected, _ = filter_expired_selected(resolve_targets(target_spec, groups, flat), expires)
+        groups, flat, expires, links = decrypt_all(sec_file)
+        selected, _ = filter_expired_selected(resolve_targets(target_spec, groups, flat, links), expires)
         child_env = build_scoped_env(flat, selected)
         try:
             os.execvpe(real_bin, [real_bin, *tool_args], child_env)
@@ -310,7 +313,8 @@ def shim_add(tool: str, targets: list[str], raw_bin_dir: str, force: bool) -> in
     spec = ",".join(targets)
     sec_file = get_sec_file()
     meta = parse_yaml_meta(sec_file)
-    resolve_meta_keys(spec, meta)
+    raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+    resolve_meta_keys(spec, meta, link_groups=raw_link_groups)
 
     bin_dir = pathlib.Path(raw_bin_dir).expanduser()
     bin_dir.mkdir(parents=True, exist_ok=True)

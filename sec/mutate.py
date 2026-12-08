@@ -22,6 +22,13 @@ from .expiry import (
     set_key_expiry,
     warn_if_rotated_key_expired,
 )
+from .links import (
+    clear_group_links,
+    expand_group_targets,
+    find_link_cycle,
+    prune_dangling_links_for_unset,
+    set_group_links,
+)
 from .store import decrypt_all, parse_yaml_meta
 
 
@@ -233,7 +240,7 @@ def cmd_unset(args) -> int:
     if not VALID_KEY_RE.match(key):
         die(f"invalid key name: {key!r}")
 
-    groups, _, expires = decrypt_all(sec_file)
+    groups, _, expires, links = decrypt_all(sec_file)
     if group not in groups or key not in groups[group]:
         die(f"unknown key: {group}.{key}")
 
@@ -256,6 +263,9 @@ def cmd_unset(args) -> int:
         clear_key_expiry(sec_file, key)
 
     print(f"Removed {group}.{key}")
+    pruned = prune_dangling_links_for_unset(sec_file, group, key, groups, links)
+    for src_grp, removed in pruned:
+        print(f"Pruned dangling link(s) from {src_grp}: {', '.join(removed)}")
     return 0
 
 
@@ -394,4 +404,108 @@ def cmd_import(args) -> int:
 
     suffix = f" (skipped {len(skipped_existing)} existing)" if skipped_existing else ""
     print(f"Imported {len(to_import)} key(s) into '{group}': {', '.join(to_import.keys())}{suffix}")
+    return 0
+
+
+def cmd_link(args) -> int:
+    """List, create, or remove group/key link references in `_sec_links`."""
+    if args.remove and not args.group:
+        die("missing group name (expected: sec link -d <group> [<target>...])", code=2)
+
+    if args.group is not None:
+        if not VALID_GROUP_RE.match(args.group):
+            die(f"invalid group name: {args.group!r}")
+        if args.group in RESERVED_GROUPS or args.group == "all":
+            die(f"reserved group name: {args.group!r}")
+
+    sec_file = get_sec_file()
+    groups, flat, _, links = decrypt_all(sec_file)
+
+    if not args.remove and args.group is None:
+        if not links:
+            print("(no links configured)")
+            return 0
+        for grp, targets in links.items():
+            print(f"{grp} -> {', '.join(targets)}")
+        return 0
+
+    assert args.group is not None
+    if not args.remove and not args.targets:
+        if args.group not in groups and args.group not in links:
+            die(f"unknown group: {args.group}")
+        targets = links.get(args.group, [])
+        if not targets:
+            print(f"(no links for {args.group})")
+            return 0
+        print(f"{args.group} -> {', '.join(targets)}")
+        return 0
+
+    if args.remove:
+        existing = links.get(args.group, [])
+        if not existing:
+            die(f"no links for group: {args.group}")
+        if not args.targets:
+            clear_group_links(sec_file, args.group)
+            print(f"Cleared links for {args.group}")
+            return 0
+        tokens = [tok.strip() for arg in args.targets for tok in arg.split(",")]
+        if any(not tok for tok in tokens):
+            die("invalid empty link target")
+        to_remove: set[str] = set()
+        removed_order: list[str] = []
+        for tok in tokens:
+            if tok in existing:
+                matches = [tok]
+            elif "." not in tok:
+                matches = [item for item in existing if item.endswith(f".{tok}")]
+            else:
+                matches = []
+            if not matches:
+                die(f"link target not found on {args.group}: {tok}")
+            for item in matches:
+                if item not in to_remove:
+                    to_remove.add(item)
+                    removed_order.append(item)
+        remaining = [item for item in existing if item not in to_remove]
+        if remaining:
+            set_group_links(sec_file, args.group, remaining)
+        else:
+            clear_group_links(sec_file, args.group)
+        print(f"Removed link(s) from {args.group}: {', '.join(removed_order)}")
+        return 0
+
+    tokens = [tok.strip() for arg in args.targets for tok in arg.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        die("invalid empty link target")
+
+    canonical: list[str] = []
+    for tok in tokens:
+        if tok == "all":
+            die("cannot link 'all'; link specific groups or keys instead")
+        if "." in tok:
+            src_grp, src_key = tok.split(".", 1)
+            if src_grp not in groups and src_grp not in links:
+                die(f"unknown link target: {tok}")
+            resolved = expand_group_targets(src_grp, groups, links)
+            if src_key not in resolved:
+                die(f"unknown link target: {tok}")
+            canonical.append(f"{src_grp}.{src_key}")
+        elif tok in groups or tok in links:
+            canonical.append(tok)
+        elif tok in flat:
+            src_grp, _ = flat[tok]
+            canonical.append(f"{src_grp}.{tok}")
+        else:
+            die(f"unknown link target: {tok}")
+
+    existing = links.get(args.group, [])
+    merged = list(dict.fromkeys([*existing, *canonical]))
+    candidate_links = {**links, args.group: merged}
+    cycle = find_link_cycle(candidate_links)
+    if cycle is not None:
+        die(f"cyclic group link detected: {' -> '.join(cycle)}")
+
+    if merged != existing:
+        set_group_links(sec_file, args.group, merged)
+    print(f"Linked {args.group} -> {', '.join(merged)}")
     return 0

@@ -7,6 +7,7 @@ import sys
 
 from .common import die, get_sec_file
 from .expiry import is_expired_iso
+from .links import expand_group_targets
 from .store import decrypt_all
 
 
@@ -123,14 +124,20 @@ def cmd_get(args) -> int:
         return 2
 
     sec_file = get_sec_file()
-    groups, flat, expires = decrypt_all(sec_file)
+    groups, flat, expires, links = decrypt_all(sec_file)
     target = args.target
 
     if "." in target:
         group, key = target.split(".", 1)
-        if group not in groups or key not in groups[group]:
+        if group in groups and key in groups[group]:
+            val = groups[group][key]
+        elif group in links:
+            resolved = expand_group_targets(group, groups, links)
+            if key not in resolved:
+                die(f"unknown key: {target}")
+            val = resolved[key]
+        else:
             die(f"unknown key: {target}")
-        val = groups[group][key]
     elif target in flat:
         key = target
         _, val = flat[target]
