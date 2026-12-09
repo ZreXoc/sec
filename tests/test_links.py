@@ -159,23 +159,36 @@ class LinkTests(SecTestCase):
 
         # sec get --print resolves worker.SEARCH_API_KEY via TTY
         master_fd, slave_fd = pty.openpty()
+        chunks: list[bytes] = []
+        stderr_text = ""
         try:
-            proc_get = subprocess.run(
+            proc_get = subprocess.Popen(
                 [str(SEC_BIN), "get", "--print", "worker.SEARCH_API_KEY"],
                 env=self.base_env,
                 stdout=slave_fd,
                 stderr=subprocess.PIPE,
-                text=True,
                 close_fds=True,
             )
             os.close(slave_fd)
             slave_fd = -1
-            got_out = os.read(master_fd, 4096).decode("utf-8").strip()
+            while True:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            rc_get = proc_get.wait(timeout=15)
+            assert proc_get.stderr is not None
+            stderr_text = proc_get.stderr.read().decode("utf-8", errors="replace")
+            proc_get.stderr.close()
         finally:
             if slave_fd >= 0:
                 os.close(slave_fd)
             os.close(master_fd)
-        self.assertEqual(proc_get.returncode, 0, proc_get.stderr)
+        got_out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        self.assertEqual(rc_get, 0, stderr_text)
         self.assertEqual(got_out, search_val)
 
         # sec shim accepts link-only group (even offline) and injects scoped keys on execution
