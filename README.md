@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash
 Installs `sec` to `~/.local/bin/sec`, package files to `~/.local/share/sec/sec`, and the agent skill to `~/.agents/skills/sec`. Pass options after `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.1.0 --no-skill
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.2.0 --no-skill
 curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
 ```
 

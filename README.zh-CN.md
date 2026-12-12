@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash
 会自动安装可执行入口到 `~/.local/bin/sec`、源码包到 `~/.local/share/sec/sec`、Agent Skill 到 `~/.agents/skills/sec`。可通过 `bash -s --` 透传参数：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.1.0 --no-skill
+curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --ref v0.2.0 --no-skill
 curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
 ```
 

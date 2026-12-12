@@ -7,7 +7,7 @@ import re
 import sys
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_SEC_FILE_STR = "~/.config/secrets/env.sops.yaml"
 DEFAULT_AGE_KEY_FILE_STR = "~/.config/sops/age/keys.txt"
 EXPIRES_SECTION = "_sec_expires"

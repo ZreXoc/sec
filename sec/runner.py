@@ -288,6 +288,7 @@ def cmd_shell(args) -> int:
     print(
         f"Entering subshell with: {keys_label} (type 'exit' or Ctrl-D to clear)",
         file=sys.stderr,
+        flush=True,
     )
     try:
         os.execvpe(shell, [shell], child_env)

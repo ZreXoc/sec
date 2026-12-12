@@ -137,5 +137,6 @@ def filter_expired_selected(
         print(
             f"sec: warning: skipping expired key(s): {', '.join(skipped)}",
             file=sys.stderr,
+            flush=True,
         )
     return active, skipped
