@@ -27,6 +27,9 @@ Use `sec` to inspect available secret names, inject only the required credential
    sec ls
    sec ls --json
    sec ls <group>
+   sec explain <targets> --json
+   sec ls --expired
+   sec ls --expires-within 7d
    ```
 
 2. **Run commands with scoped injection + output redaction**
@@ -35,6 +38,7 @@ Use `sec` to inspect available secret names, inject only the required credential
 
    ```bash
    sec run <group|KEY,...> -- <cmd...>
+   sec run --strict <targets> -- <cmd...>  # refuse expired or empty keys and empty selections
    ```
 
    When referencing injected variables inside shell commands, wrap the inner command in `sh -c '...'` with single quotes so the outer shell does not expand `$VAR` early:
@@ -58,7 +62,7 @@ Use `sec` to inspect available secret names, inject only the required credential
 ## Human Management Reference
 
 - **First-time setup**: `sec init` (creates `age` keypair, `.sops.yaml`, and starter encrypted file)
-- **Bulk import**: `sec import <group> <file> [--dry-run] [--keys K1,K2] [--overwrite]`
+- **Bulk import**: `sec import <group> <file> [--dry-run] [--keys K1,K2] [--overwrite] [--strict]` (strict mode rejects unsupported lines and missing requested keys)
 - **Set or rotate one key**: `sec set <group> <KEY> [-m "comment"] [-e 12h]` (prompts without echo, or reads from `stdin`; omit value with `-m`/`-e` on an existing key to update/clear only its comment or expiration; expired keys stay stored as `(expired)` in `sec ls` and are skipped during env injection)
 - **Remove keys**: `sec unset <group> <KEY>` (or `group.KEY`), or batch-prune expired keys with `sec unset --expired [group] [--dry-run] [-y]` (automatically cleans `_sec_expires`, empty groups, and dangling `_sec_links`)
 - **Link keys or groups without duplicating secrets**: `sec link <group> <target> [<target>...]`, `sec link [group]`, `sec link -d <group> [<targets...>]` (accepts `group`, bare `KEY`, or `group.KEY`; rejects cycles and propagates value rotation and expiry)

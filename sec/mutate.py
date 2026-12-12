@@ -2,144 +2,37 @@
 
 from __future__ import annotations
 
-import os
 import sys
 
 from .common import (
     EXPIRES_SECTION,
-    GROUP_RE,
     IMPORT_LINE_RE,
-    KEY_RE,
+    LINKS_SECTION,
     RESERVED_GROUPS,
     VALID_GROUP_RE,
     VALID_KEY_RE,
     die,
     get_sec_file,
-    sops_env,
 )
-from .expiry import (
-    clear_key_expiry,
-    is_expired_iso,
-    parse_expires_spec,
-    set_key_expiry,
-    warn_if_rotated_key_expired,
-)
-from .links import (
-    clear_group_links,
-    expand_group_targets,
-    find_link_cycle,
-    prune_dangling_links,
-    set_group_links,
-)
-from .store import decrypt_all, parse_yaml_meta
+from .expiry import is_expired_iso, parse_expires_spec
+from .links import expand_group_targets, find_link_cycle, format_link_value, prune_dangling_links
+from .store import decrypt_all, read_metadata
+from .transaction import commit_changes
 
 
-def update_yaml_key_comment(text: str, group: str, key: str, comment: str) -> str:
-    """Attach, replace, or clear indented `#` comment lines directly above `group`.`key`."""
-    lines = text.splitlines()
-    current_group: str | None = None
-    key_idx: int | None = None
-
-    for idx, raw_line in enumerate(lines):
-        if raw_line.rstrip() == "sops:":
-            break
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not raw_line[0].isspace():
-            m_grp = GROUP_RE.match(raw_line)
-            if m_grp:
-                current_group = m_grp.group(1)
-                if current_group == "sops":
-                    break
-            else:
-                current_group = None
-            continue
-        if current_group == group:
-            m_key = KEY_RE.match(raw_line)
-            if m_key:
-                found_key = m_key.group(1) or m_key.group(2) or m_key.group(3)
-                if found_key == key:
-                    key_idx = idx
-                    break
-
-    if key_idx is None:
-        die(f"key not found in YAML: {group}.{key}")
-
-    indent = lines[key_idx][: len(lines[key_idx]) - len(lines[key_idx].lstrip(" \t"))]
-    comment_start = key_idx
-    while (
-        comment_start > 0
-        and lines[comment_start - 1].startswith((" ", "\t"))
-        and lines[comment_start - 1].lstrip().startswith("#")
-    ):
-        comment_start -= 1
-
-    new_comments = [f"{indent}# {ln.strip()}" for ln in comment.splitlines() if ln.strip()]
-    lines[comment_start:key_idx] = new_comments
-    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
-
-
-def cmd_edit_comment(raw_args: list[str]) -> int:
-    if len(raw_args) != 1:
-        die("usage: sec _edit-comment <yaml-path>", code=2)
-
-    group = os.environ.get("_SEC_COMMENT_GROUP", "")
-    key = os.environ.get("_SEC_COMMENT_KEY", "")
-    comment = os.environ.get("_SEC_COMMENT_TEXT")
-    if not group or not key or comment is None:
-        die("missing comment editor context", code=2)
-
-    path = raw_args[0]
-    with open(path, "r", encoding="utf-8") as handle:
-        original = handle.read()
-    updated = update_yaml_key_comment(original, group, key, comment)
-    if updated != original:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(updated)
-    return 0
-
-
-def set_yaml_key_comment(
-    sec_file: os.PathLike[str] | str,
-    group: str,
-    key: str,
-    comment: str,
-) -> None:
-    import shlex
-    import subprocess
-
-    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    editor_cmd = f"{shlex.quote(sys.executable)} -m sec _edit-comment"
-    env = sops_env()
-    prev_pythonpath = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = (
-        f"{pkg_parent}{os.pathsep}{prev_pythonpath}" if prev_pythonpath else pkg_parent
-    )
-    env["SOPS_EDITOR"] = editor_cmd
-    env["EDITOR"] = editor_cmd
-    env.pop("VISUAL", None)
-    env["_SEC_COMMENT_GROUP"] = group
-    env["_SEC_COMMENT_KEY"] = key
-    env["_SEC_COMMENT_TEXT"] = comment
-
-    proc = subprocess.run(
-        ["sops", str(sec_file)],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode not in (0, 200):
-        err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
-        die(f"failed to update comment for {group}.{key}: {err}")
+def _key_owners(sec_file, group):
+    if not VALID_GROUP_RE.fullmatch(group):
+        die(f"invalid group name: {group!r}")
+    if group in RESERVED_GROUPS or group == "all":
+        die(f"reserved group name: {group!r}")
+    meta, _ = read_metadata(sec_file)
+    return {k: g for g, entries in meta.items() for k, _ in entries}
 
 
 def cmd_set(args) -> int:
     import getpass
-    import json
     import shutil
-    import subprocess
+    from datetime import datetime, timezone
 
     sec_file = get_sec_file()
     group = args.group
@@ -147,11 +40,7 @@ def cmd_set(args) -> int:
     message = args.message
     expires_arg = args.expires
 
-    if not VALID_GROUP_RE.match(group):
-        die(f"invalid group name: {group!r}")
-    if group in RESERVED_GROUPS:
-        die(f"reserved group name: {group!r}")
-    if not VALID_KEY_RE.match(key):
+    if not VALID_KEY_RE.fullmatch(key):
         die(f"invalid key name: {key!r}")
     if message is not None and "\x00" in message:
         die("comment must not contain NUL bytes", code=2)
@@ -165,8 +54,10 @@ def cmd_set(args) -> int:
     if not sec_file.exists():
         die(f"secrets file not found: {sec_file}")
 
-    meta = parse_yaml_meta(sec_file)
-    key_exists = group in meta and any(k == key for k, _ in meta[group])
+    owners = _key_owners(sec_file, group)
+    if key in owners and owners[key] != group:
+        die(f"{key} already exists in group '{owners[key]}'")
+    key_exists = key in owners
     allow_keep = key_exists and (message is not None or expires_arg is not None)
 
     if sys.stdin.isatty():
@@ -179,78 +70,48 @@ def cmd_set(args) -> int:
     else:
         val = sys.stdin.read().rstrip("\r\n")
 
-    if not val:
-        if allow_keep:
-            updates: list[str] = []
-            if message is not None:
-                set_yaml_key_comment(sec_file, group, key, message)
-                has_comment = any(ln.strip() for ln in message.splitlines())
-                updates.append(f"{'Updated' if has_comment else 'Cleared'} comment")
-            if expires_arg is not None:
-                if parsed_expiry is not None:
-                    set_key_expiry(sec_file, key, parsed_expiry)
-                    updates.append(f"Updated expiry ({parsed_expiry})")
-                else:
-                    clear_key_expiry(sec_file, key)
-                    updates.append("Cleared expiry")
-            print(f"{'; '.join(updates)} for {group}.{key}")
-            return 0
+    if not val and not allow_keep:
         die("refusing to store empty value")
-
-    if group in meta:
-        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
-        stdin_payload = json.dumps(val)
-    else:
-        index_expr = f"[{json.dumps(group)}]"
-        stdin_payload = json.dumps({key: val})
-
-    proc = subprocess.run(
-        ["sops", "set", "--value-stdin", str(sec_file), index_expr],
-        input=stdin_payload,
-        env=sops_env(),
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
-        die(f"failed to update {group}.{key}: {err}")
-
+    if "\x00" in val:
+        die("environment values cannot contain NUL bytes")
+    changes = {group: {key: val}} if val else {}
+    comments = {group: {key: message}} if message is not None else None
+    updates = []
     if message is not None:
-        set_yaml_key_comment(sec_file, group, key, message)
+        updates.append("Updated comment" if message.strip() else "Cleared comment")
     if expires_arg is not None:
-        if parsed_expiry is not None:
-            set_key_expiry(sec_file, key, parsed_expiry)
-        else:
-            clear_key_expiry(sec_file, key)
-    elif key_exists:
-        warn_if_rotated_key_expired(sec_file, group, key)
-
-    print(f"Saved {group}.{key} (len={len(val)})")
+        changes[EXPIRES_SECTION] = {key: parsed_expiry}
+        updates.append(f"Updated expiry ({parsed_expiry})" if parsed_expiry else "Cleared expiry")
+    expires = commit_changes(sec_file, changes, comments)
+    if key_exists and expires_arg is None and key in expires and is_expired_iso(expires[key], datetime.now(timezone.utc)):
+        print(f"sec: warning: {group}.{key} is expired (pass -e <duration> to renew or -e never to clear)", file=sys.stderr)
+    print(f"Saved {group}.{key} (len={len(val)})" if val else f"{'; '.join(updates)} for {group}.{key}")
     return 0
 
 
-def _sops_unset(
-    sec_file: os.PathLike[str] | str,
-    index_expr: str,
-    label: str,
-) -> None:
-    """Remove an encrypted entry or section from `sec_file` via `sops unset`."""
-    import subprocess
+def _remove_keys(sec_file, pairs, groups, expires, links):
+    changes = {}
+    for group, key in pairs:
+        changes.setdefault(group, {})[key] = None
+        if key in expires:
+            changes.setdefault(EXPIRES_SECTION, {})[key] = None
+    remaining = prune_dangling_links(pairs, groups, links)
+    return _commit_links(sec_file, links, remaining, changes)
 
-    proc = subprocess.run(
-        ["sops", "unset", str(sec_file), index_expr],
-        env=sops_env(),
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops unset exited with {proc.returncode}"
-        die(f"failed to remove {label}: {err}")
+
+def _commit_links(sec_file, before, after, changes):
+    removed = []
+    for group, targets in before.items():
+        kept = after.get(group, [])
+        if targets != kept:
+            changes.setdefault(LINKS_SECTION, {})[group] = format_link_value(kept) if kept else None
+            removed.append((group, [t for t in targets if t not in kept]))
+    commit_changes(sec_file, changes)
+    return removed
 
 
 def _cmd_unset_expired(args) -> int:
     """Batch-remove expired keys, optionally scoped to one group."""
-    import json
     from datetime import datetime, timezone
 
     if args.key is not None:
@@ -308,26 +169,8 @@ def _cmd_unset_expired(args) -> int:
             print("Aborted.")
             return 1
 
-    by_group: dict[str, list[str]] = {}
-    for grp, k, _ in expired_targets:
-        by_group.setdefault(grp, []).append(k)
-
-    for grp, grp_keys in by_group.items():
-        if len(grp_keys) == len(groups[grp]):
-            _sops_unset(sec_file, f"[{json.dumps(grp)}]", grp)
-        else:
-            for k in grp_keys:
-                _sops_unset(sec_file, f"[{json.dumps(grp)}][{json.dumps(k)}]", f"{grp}.{k}")
-
-    removed_key_names = {k for _, k, _ in expired_targets}
-    if expires and set(expires.keys()).issubset(removed_key_names):
-        _sops_unset(sec_file, f"[{json.dumps(EXPIRES_SECTION)}]", EXPIRES_SECTION)
-    else:
-        for _, k, _ in expired_targets:
-            clear_key_expiry(sec_file, k)
-
     removed_pairs = [(grp, k) for grp, k, _ in expired_targets]
-    pruned = prune_dangling_links(sec_file, removed_pairs, groups, links)
+    pruned = _remove_keys(sec_file, removed_pairs, groups, expires, links)
 
     print(
         f"Removed {len(removed_pairs)} expired key(s): "
@@ -339,8 +182,6 @@ def _cmd_unset_expired(args) -> int:
 
 
 def cmd_unset(args) -> int:
-    import json
-
     if args.expired:
         return _cmd_unset_expired(args)
     if args.dry_run or args.yes:
@@ -364,34 +205,32 @@ def cmd_unset(args) -> int:
     if group not in groups or key not in groups[group]:
         die(f"unknown key: {group}.{key}")
 
-    if len(groups[group]) == 1:
-        index_expr = f"[{json.dumps(group)}]"
-    else:
-        index_expr = f"[{json.dumps(group)}][{json.dumps(key)}]"
-
-    _sops_unset(sec_file, index_expr, f"{group}.{key}")
-
-    if key in expires:
-        clear_key_expiry(sec_file, key)
-
+    pruned = _remove_keys(sec_file, [(group, key)], groups, expires, links)
     print(f"Removed {group}.{key}")
-    pruned = prune_dangling_links(sec_file, [(group, key)], groups, links)
     for src_grp, removed in pruned:
         print(f"Pruned dangling link(s) from {src_grp}: {', '.join(removed)}")
     return 0
 
 
-def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
-    """Parse KEY=VALUE / export KEY=VALUE lines into (key, value, warn_dollar)."""
+def parse_env_assignments(text: str, *, strict=False) -> list[tuple[str, str, bool]]:
+    """Parse literal assignments. Never evaluate shell syntax."""
+    import re
+
     items: list[tuple[str, str, bool]] = []
-    for raw_line in text.splitlines():
+    for line, raw_line in enumerate(text.splitlines(), 1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         m = IMPORT_LINE_RE.match(raw_line)
         if not m:
+            if strict:
+                die(f"unsupported assignment at line {line}", code=2)
             continue
         key, raw_rhs = m.group(1), m.group(2).strip()
+        if "\x00" in raw_rhs:
+            die(f"NUL byte at line {line}", code=2)
+        if strict and not re.fullmatch(r"""'[^']+'|"(?:[^"\\$`]|\\["\\])+"|[^\s'"\\$`;&|<>]+""", raw_rhs):
+            die(f"unsupported or empty assignment at line {line}", code=2)
         warn_dollar = False
         if len(raw_rhs) >= 2 and raw_rhs[0] == "'" and raw_rhs[-1] == "'":
             val = raw_rhs[1:-1]
@@ -408,16 +247,10 @@ def parse_env_assignments(text: str) -> list[tuple[str, str, bool]]:
 
 
 def cmd_import(args) -> int:
-    import json
     import pathlib
     import shutil
-    import subprocess
 
     group = args.group
-    if not VALID_GROUP_RE.match(group):
-        die(f"invalid group name: {group!r}")
-    if group in RESERVED_GROUPS:
-        die(f"reserved group name: {group!r}")
     if not shutil.which("sops"):
         die("sops binary not found in PATH")
 
@@ -433,7 +266,7 @@ def cmd_import(args) -> int:
             die(f"source file not found: {src_path}")
         raw_text = src_path.read_text(encoding="utf-8")
 
-    parsed = parse_env_assignments(raw_text)
+    parsed = parse_env_assignments(raw_text, strict=args.strict)
     parsed_map: dict[str, tuple[str, bool]] = {}
     for k, v, warn_dollar in parsed:
         parsed_map[k] = (v, warn_dollar)
@@ -445,13 +278,14 @@ def cmd_import(args) -> int:
         filtered: dict[str, tuple[str, bool]] = {}
         for req in requested:
             if req not in parsed_map:
+                if args.strict:
+                    die(f"requested key not found: {req}", code=2)
                 print(f"Warning: {req} not found in source file", file=sys.stderr)
             else:
                 filtered[req] = parsed_map[req]
         parsed_map = filtered
 
-    meta = parse_yaml_meta(sec_file)
-    existing_map = {k: g for g, entries in meta.items() for k, _ in entries}
+    existing_map = _key_owners(sec_file, group)
 
     to_import: dict[str, str] = {}
     skipped_existing: list[str] = []
@@ -483,37 +317,7 @@ def cmd_import(args) -> int:
         print(f"Imported 0 key(s) into '{group}' (skipped {len(skipped_existing)} existing).")
         return 0
 
-    env = sops_env()
-    if group not in meta:
-        proc = subprocess.run(
-            ["sops", "set", "--value-stdin", str(sec_file), f"[{json.dumps(group)}]"],
-            input=json.dumps(to_import),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
-            die(f"failed to import into {group}: {err}")
-    else:
-        for key, val in to_import.items():
-            proc = subprocess.run(
-                [
-                    "sops",
-                    "set",
-                    "--value-stdin",
-                    str(sec_file),
-                    f"[{json.dumps(group)}][{json.dumps(key)}]",
-                ],
-                input=json.dumps(val),
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                err = proc.stderr.strip() or f"sops set exited with {proc.returncode}"
-                die(f"failed to import {group}.{key}: {err}")
-
+    commit_changes(sec_file, {group: to_import})
     suffix = f" (skipped {len(skipped_existing)} existing)" if skipped_existing else ""
     print(f"Imported {len(to_import)} key(s) into '{group}': {', '.join(to_import.keys())}{suffix}")
     return 0
@@ -556,10 +360,6 @@ def cmd_link(args) -> int:
         existing = links.get(args.group, [])
         if not existing:
             die(f"no links for group: {args.group}")
-        if not args.targets:
-            clear_group_links(sec_file, args.group)
-            print(f"Cleared links for {args.group}")
-            return 0
         tokens = [tok.strip() for arg in args.targets for tok in arg.split(",")]
         if any(not tok for tok in tokens):
             die("invalid empty link target")
@@ -578,12 +378,20 @@ def cmd_link(args) -> int:
                 if item not in to_remove:
                     to_remove.add(item)
                     removed_order.append(item)
-        remaining = [item for item in existing if item not in to_remove]
+        candidate = links.copy()
+        remaining = [item for item in existing if item not in to_remove] if tokens else []
         if remaining:
-            set_group_links(sec_file, args.group, remaining)
+            candidate[args.group] = remaining
         else:
-            clear_group_links(sec_file, args.group)
-        print(f"Removed link(s) from {args.group}: {', '.join(removed_order)}")
+            del candidate[args.group]
+        pruned = _commit_links(sec_file, links, prune_dangling_links([], groups, candidate), {})
+        if tokens:
+            print(f"Removed link(s) from {args.group}: {', '.join(removed_order)}")
+        else:
+            print(f"Cleared links for {args.group}")
+        for group, removed in pruned:
+            if group != args.group:
+                print(f"Pruned dangling link(s) from {group}: {', '.join(removed)}")
         return 0
 
     tokens = [tok.strip() for arg in args.targets for tok in arg.split(",")]
@@ -618,6 +426,6 @@ def cmd_link(args) -> int:
         die(f"cyclic group link detected: {' -> '.join(cycle)}")
 
     if merged != existing:
-        set_group_links(sec_file, args.group, merged)
+        commit_changes(sec_file, {LINKS_SECTION: {args.group: format_link_value(merged)}})
     print(f"Linked {args.group} -> {', '.join(merged)}")
     return 0

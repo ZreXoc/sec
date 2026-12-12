@@ -7,93 +7,117 @@ import re
 import sys
 
 from .common import (
-    DEFAULT_SEC_FILE_STR,
-    LINKS_SECTION,
     die,
     get_age_key_file,
     get_sec_file,
-    parse_raw_section_keys,
 )
-from .expiry import filter_expired_selected
 from .store import (
     build_scoped_env,
     decrypt_all,
-    parse_yaml_meta,
+    load_selected,
+    read_metadata,
     resolve_meta_keys,
-    resolve_targets,
     split_run_command,
 )
-
-
-def build_redactor(selected: dict[str, str]) -> tuple[re.Pattern[bytes] | None, dict[bytes, bytes], int]:
+ 
+ 
+def build_redactor(selected: dict[str, str]) -> tuple[re.Pattern[bytes] | None, dict]:
     import base64
     import urllib.parse
 
-    patterns: dict[bytes, bytes] = {}
+    trie: dict = {}
     for key, val in selected.items():
-        if len(val) < 6:
+        if not val:
             continue
         replacement = f"[REDACTED:{key}]".encode("utf-8")
-        candidates = [val.encode("utf-8")]
-        quoted = urllib.parse.quote(val, safe="")
+        raw = val.encode("utf-8")
+        candidates = [raw, base64.b64encode(raw)]
+        quoted = urllib.parse.quote_from_bytes(raw, safe="")
         if quoted != val:
-            candidates.append(quoted.encode("utf-8"))
-        if len(val) >= 8:
-            candidates.append(base64.b64encode(val.encode("utf-8")))
-        for pat in candidates:
-            if pat not in patterns:
-                patterns[pat] = replacement
+            candidates.append(quoted.encode("ascii"))
+        for pattern in candidates:
+            node = trie
+            for byte in pattern:
+                child = node.get(byte)
+                if child is None:
+                    node[byte] = child = {}
+                node = child
+            node.setdefault(None, replacement)
 
-    if not patterns:
-        return None, {}, 0
-
-    ordered = sorted(patterns.keys(), key=len, reverse=True)
-    regex = re.compile(b"|".join(re.escape(p) for p in ordered))
-    max_len = len(ordered[0])
-    return regex, patterns, max_len
+    # Search in C for candidate start bytes; walk the trie only at those starts.
+    starts = re.compile(b"[" + re.escape(bytes(trie)) + b"]") if trie else None
+    return starts, trie
 
 
 def stream_redacted(
     pipe,
     dest_fd: int,
-    regex: re.Pattern[bytes] | None,
-    repl_map: dict[bytes, bytes],
-    max_pat_len: int,
+    starts: re.Pattern[bytes] | None,
+    trie: dict,
 ) -> None:
-    src_fd = pipe.fileno()
-    buf = b""
-    tail_len = max(0, max_pat_len - 1)
-
-    def repl(match: re.Match[bytes]) -> bytes:
-        return repl_map[match.group(0)]
-
-    def write_all(data: bytes) -> None:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(dest_fd, view[written:])
+    def write_all(data: memoryview) -> None:
+        while data:
+            written = os.write(dest_fd, data)
+            if written == len(data):
+                break
+            if not written:
+                raise OSError("write returned zero bytes")
+            data = data[written:]
 
     try:
+        src_fd = pipe.fileno()
+        pending = b""
         while True:
             chunk = os.read(src_fd, 4096)
+            if not chunk and not pending:
+                break
+            if starts is None:
+                write_all(memoryview(chunk))
+                continue
+
+            buf = pending + chunk
+            view = memoryview(buf)
+            size = len(buf)
+            output = None
+            pos = consumed = 0
+            while match := starts.search(buf, pos):
+                pos = end = match.start()
+                node = trie
+                replacement = None
+                while end < size:
+                    child = node.get(buf[end])
+                    if child is None:
+                        break
+                    node = child
+                    end += 1
+                    marker = node.get(None)
+                    if marker is not None:
+                        replacement = marker
+                        match_end = end
+
+                # The None entry ends a match; byte entries may extend it.
+                if chunk and end == size and (None not in node or len(node) > 1):
+                    break
+                if replacement is None:
+                    pos += 1
+                else:
+                    if output is None:
+                        output = bytearray()
+                    output.extend(view[consumed:pos])
+                    output.extend(replacement)
+                    pos = consumed = match_end
+            else:
+                pos = size
+
+            tail = view[consumed:pos]
+            if output is None:
+                write_all(tail)
+            else:
+                output.extend(tail)
+                write_all(memoryview(output))
             if not chunk:
                 break
-            buf += chunk
-            if regex is not None:
-                buf = regex.sub(repl, buf)
-            if tail_len == 0:
-                if buf:
-                    write_all(buf)
-                    buf = b""
-            elif len(buf) > tail_len:
-                flush_len = len(buf) - tail_len
-                write_all(buf[:flush_len])
-                buf = buf[flush_len:]
-
-        if buf:
-            if regex is not None:
-                buf = regex.sub(repl, buf)
-            write_all(buf)
+            pending = buf[pos:]
     finally:
         pipe.close()
 
@@ -104,12 +128,11 @@ def cmd_run(args) -> int:
     import threading
 
     cmd = split_run_command(args.cmd)
-    sec_file = get_sec_file()
-    groups, flat, expires, links = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(args.targets, groups, flat, links), expires)
+    flat, selected = load_selected(args.targets, strict=args.strict)
 
     child_env = build_scoped_env(flat, selected)
-    regex, repl_map, max_pat_len = build_redactor(selected)
+    redactor = build_redactor(selected)
+    stdout_fd, stderr_fd = sys.stdout.fileno(), sys.stderr.fileno()
 
     try:
         proc = subprocess.Popen(
@@ -130,35 +153,43 @@ def cmd_run(args) -> int:
     old_int = signal.signal(signal.SIGINT, forward_signal)
     old_term = signal.signal(signal.SIGTERM, forward_signal)
 
-    t_out = threading.Thread(
-        target=stream_redacted,
-        args=(proc.stdout, sys.stdout.fileno(), regex, repl_map, max_pat_len),
-        daemon=True,
-    )
-    t_err = threading.Thread(
-        target=stream_redacted,
-        args=(proc.stderr, sys.stderr.fileno(), regex, repl_map, max_pat_len),
-        daemon=True,
-    )
-    t_out.start()
-    t_err.start()
+    errors: dict[str, OSError] = {}
+
+    def forward_output(name: str, pipe, dest_fd: int) -> None:
+        try:
+            stream_redacted(pipe, dest_fd, *redactor)
+        except OSError as exc:
+            errors[name] = exc
 
     try:
+        threads = [
+            threading.Thread(target=forward_output, args=(name, pipe, fd), daemon=True)
+            for name, pipe, fd in (
+                ("stdout", proc.stdout, stdout_fd),
+                ("stderr", proc.stderr, stderr_fd),
+            )
+        ]
+        for thread in threads:
+            thread.start()
         rc = proc.wait()
-        t_out.join()
-        t_err.join()
+        for thread in threads:
+            thread.join()
     finally:
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
 
-    return rc
+    for name, exc in errors.items():
+        try:
+            os.write(stderr_fd, f"sec: {name} redaction failed: {exc}\n".encode())
+        except OSError:
+            break  # The diagnostics stream is unavailable.
+
+    return 128 - rc if rc < 0 else rc or int(bool(errors))
 
 
 def run_exec(targets: str, raw_cmd: list[str]) -> int:
     cmd = split_run_command(raw_cmd)
-    sec_file = os.path.expanduser(os.environ.get("SEC_FILE") or DEFAULT_SEC_FILE_STR)
-    groups, flat, expires, links = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(targets, groups, flat, links), expires)
+    flat, selected = load_selected(targets)
 
     child_env = build_scoped_env(flat, selected)
     try:
@@ -183,8 +214,7 @@ def cmd_env(args) -> int:
         import shutil
 
         spec = ",".join(args.targets) if args.targets else "all"
-        meta = parse_yaml_meta(sec_file)
-        raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+        meta, raw_link_groups = read_metadata(sec_file)
         links: dict[str, list[str]] | None = None
         if (
             raw_link_groups
@@ -194,7 +224,8 @@ def cmd_env(args) -> int:
             _, _, _, links = decrypt_all(sec_file)
         keys = resolve_meta_keys(spec, meta, links=links, link_groups=raw_link_groups)
         if keys:
-            print("unset " + " ".join(shlex.quote(k) for k in keys))
+            names = " ".join(keys)
+            print(f"unset {names}" + (f" && _sec_untrack {names}" if args.track else ""))
         if sys.stdout.isatty():
             print(
                 f'Note: stdout is a terminal, so nothing was unset in your shell. '
@@ -222,8 +253,9 @@ def cmd_env(args) -> int:
         die("missing targets (expected: sec env [--export|--unset] <group|KEY,...>)")
 
     spec = ",".join(args.targets)
-    groups, flat, expires, links = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat, links), expires)
+    _, selected = load_selected(spec)
+    if args.track and selected:
+        print("_sec_track", *selected)
 
     for key, val in selected.items():
         print(f"export {key}={shlex.quote(val)}")
@@ -247,9 +279,7 @@ def cmd_env(args) -> int:
 
 def cmd_shell(args) -> int:
     spec = ",".join(args.targets)
-    sec_file = get_sec_file()
-    groups, flat, expires, links = decrypt_all(sec_file)
-    selected, _ = filter_expired_selected(resolve_targets(spec, groups, flat, links), expires)
+    flat, selected = load_selected(spec)
 
     child_env = build_scoped_env(flat, selected)
     child_env["SEC_SHELL"] = spec

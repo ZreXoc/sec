@@ -13,6 +13,62 @@ from helpers import SEC_BIN, SecTestCase
 
 
 class MutateTests(SecTestCase):
+    def test_reject_conflicting_owners_and_reserved_all_before_writing(self):
+        self.init_store()
+        original = self.sec_file.read_bytes()
+        for args in (("set", "other", "EXAMPLE_KEY"), ("set", "all", "K"), ("import", "all", "-")):
+            result = self.run_sec(*args, stdin_text="K=unused\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.sec_file.read_bytes(), original)
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
+    def test_strict_import_rejects_entire_input_without_echoing_values(self):
+        self.init_store()
+        original = self.sec_file.read_bytes()
+        for bad in ("invalid", "BAD=", "BAD='unfinished", "BAD=$(command)", "BAD=value # comment"):
+            result = self.run_sec("import", "--strict", "app", "-", stdin_text=f"OK=private\n{bad}\n")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("line 2", result.stderr)
+            self.assertNotIn("private", result.stderr)
+            self.assertEqual(self.sec_file.read_bytes(), original)
+        missing = self.run_sec("import", "--strict", "app", "-", "--keys", "NOPE", stdin_text="A=test")
+        self.assertEqual(missing.returncode, 2)
+        result = self.run_sec("import", "--strict", "app", "-", stdin_text="export A='literal $var'\nB=other")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Imported 2", result.stdout)
+
+    def test_local_expiry_uses_target_date_offset(self):
+        self.init_store()
+        for date, expected in (("2030-01-01", "2030-01-02T04:59:59Z"),
+                               ("2030-07-01T12:00:00", "2030-07-01T16:00:00Z")):
+            result = self.run_sec("set", "app", "KEY", "-e", date, stdin_text="value",
+                                  extra_env={"TZ": "America/New_York"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            info = json.loads(self.run_sec("ls", "--json").stdout)
+            self.assertEqual(info["groups"]["app"][0]["expires_at"], expected)
+
+    def test_concurrent_writes_and_failed_validation(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.init_store()
+        def write(i):
+            return self.run_sec("set", "ops", f"KEY_{i}", stdin_text=f"value-{i}", timeout=15)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for result in pool.map(write, range(4)):
+                self.assertEqual(result.returncode, 0, result.stderr)
+        entries = json.loads(self.run_sec("ls", "--json").stdout)["groups"]["ops"]
+        self.assertEqual({e["key"] for e in entries}, {f"KEY_{i}" for i in range(4)})
+
+        before = self.sec_file.read_bytes()
+        editor = self.root / "editor"
+        editor.write_text("#!/bin/sh\nprintf '\\nother:\\n    KEY_0: duplicate\\n' >> \"$1\"\n")
+        editor.chmod(0o700)
+        failed = self.run_sec("edit", extra_env={"SOPS_EDITOR": str(editor)}, timeout=10)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("duplicate key", failed.stderr)
+        self.assertEqual(self.sec_file.read_bytes(), before)
+
     def test_import_from_dotenv_filters_dry_run_and_overwrite(self) -> None:
         self.init_store()
         self.assertEqual(self.run_sec("set", "other", "EXIST_OTHER", stdin_text="existing-other-val\n").returncode, 0)

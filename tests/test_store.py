@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import stat
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from helpers import SecTestCase
+from sec.store import decrypt_all, parse_yaml_meta_and_extras_text
 
 
 class StoreTests(SecTestCase):
@@ -40,6 +45,127 @@ class StoreTests(SecTestCase):
         ls_res = self.run_sec("ls")
         self.assertEqual(ls_res.returncode, 0, ls_res.stderr)
         self.assertIn("CUSTOM_KEY", ls_res.stdout)
+
+    def test_init_leaves_existing_parent_permissions_alone(self) -> None:
+        for parent in (self.age_key_file.parent, self.sec_file.parent):
+            parent.mkdir(parents=True)
+            parent.chmod(0o750)
+
+        self.init_store()
+
+        for parent in (self.age_key_file.parent, self.sec_file.parent):
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(self.age_key_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.sec_file.stat().st_mode), 0o600)
+
+    def test_check_and_run_accept_inline_age_key_without_inheriting_it(self) -> None:
+        self.init_store()
+        env = {"SOPS_AGE_KEY": self.age_key_file.read_text(encoding="utf-8")}
+        self.age_key_file.unlink()
+
+        checked = self.run_sec("check", extra_env=env)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        child = self.run_sec(
+            "run", "EXAMPLE_KEY", "--", "sh", "-c",
+            'test -n "$EXAMPLE_KEY" && test -z "${SOPS_AGE_KEY+x}"',
+            extra_env=env,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+
+    def test_metadata_ignores_multiline_values_and_keeps_key_comments(self) -> None:
+        text = (
+            "app:\n"
+            "    # Block description\n"
+            "    BLOCK: |-\n"
+            "        # private-block-text\n"
+            "        FAKE_BLOCK_KEY: private\n"
+            "    # Folded description\n"
+            "    FOLDED: >-\n"
+            "        # private-folded-text\n"
+            "    QUOTED: 'start\n"
+            "\n"
+            "    # private-quoted-text with an escaped '' quote\n"
+            "    FAKE_QUOTED_KEY: private'\n"
+            '    DOUBLE: "start with an escaped \\"\n'
+            "    # private-double-text\n"
+            '    FAKE_DOUBLE_KEY: private"\n'
+            "    # ENC[encrypted-comment]\n"
+            "    # Actual line one\n"
+            "    # Actual line two\n"
+            '    "AFTER": "value"\n'
+            "_sec_expires:\n"
+            "    AFTER: '2099-12-01T00:00:00Z' # expiry note\n"
+            "    BLOCK: |- \n"
+            "        FAKE_EXPIRY: '2099-12-01T00:00:00Z'\n"
+            "_sec_links:\n"
+            '    view: "app.AFTER,app.FOLDED" # link note\n'
+            "    malformed: not.a.valid.target\n"
+            '    multiline: "start\n'
+            '    fake: app.BLOCK"\n'
+            "sops:\n"
+            "    IGNORED: value\n"
+        )
+        meta, expires, links = parse_yaml_meta_and_extras_text(text)
+        self.assertEqual(meta, {"app": [
+            ("BLOCK", "Block description"),
+            ("FOLDED", "Folded description"),
+            ("QUOTED", ""),
+            ("DOUBLE", ""),
+            ("AFTER", "Actual line one; Actual line two"),
+        ]})
+        self.assertEqual(expires, {"AFTER": "2099-12-01T00:00:00Z"})
+        self.assertEqual(links, {"view": ["app.AFTER", "app.FOLDED"]})
+
+    def test_ls_never_prints_multiline_secret_content(self) -> None:
+        self.init_store()
+        value = "start\n# private-comment-shaped-text\nFAKE_KEY: private-key-shaped-text\nend"
+        saved = self.run_sec("set", "app", "BLOCK", "-m", "Public description", stdin_text=value)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+
+        listed = self.run_sec("ls", "app", "--json")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout)["groups"]["app"], [
+            {"key": "BLOCK", "description": "Public description"},
+        ])
+        self.assertNotIn("private-", listed.stdout)
+
+    def test_decrypt_rejects_bad_names_and_non_string_values_without_echoing_them(self) -> None:
+        self.sec_file.parent.mkdir()
+        self.sec_file.touch()
+        cases = [
+            ({"private-name!": {}}, "invalid group name"),
+            ({"app": {"private-name!": "value"}}, "invalid key name"),
+            ({"app": {"KEY\n": "value"}}, "invalid key name"),
+            ({"app": {"KEY": ["private-content"]}}, "must be a string"),
+            ({"app": {"KEY": None}}, "must be a string"),
+            ({"app": {"KEY": 42}}, "must be a string"),
+            ({"app": {"KEY": True}}, "must be a string"),
+            ({"_sec_expires": {"private-name!": "date"}}, "invalid key name"),
+            ({"_sec_links": {"bad": "private-target!"}}, "invalid link target"),
+        ]
+        for data, message in cases:
+            with self.subTest(message=message):
+                proc = subprocess.CompletedProcess(["sops"], 0, json.dumps(data), "")
+                with patch("shutil.which", return_value="/fixture/sops"), patch(
+                    "subprocess.run", return_value=proc
+                ), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit):
+                        decrypt_all(self.sec_file)
+                self.assertIn(message, stderr.getvalue())
+                self.assertNotIn("private-", stderr.getvalue())
+
+    def test_decrypt_does_not_echo_backend_diagnostics(self) -> None:
+        self.sec_file.parent.mkdir()
+        self.sec_file.touch()
+        proc = subprocess.CompletedProcess(["sops"], 1, "", "parse error near private-content")
+        with patch("shutil.which", return_value="/fixture/sops"), patch(
+            "subprocess.run", return_value=proc
+        ), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit):
+                decrypt_all(self.sec_file)
+
+        self.assertIn("failed to decrypt", stderr.getvalue())
+        self.assertNotIn("private-content", stderr.getvalue())
 
     def test_set_unset_and_check_consistency(self) -> None:
         self.init_store()

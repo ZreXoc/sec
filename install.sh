@@ -42,7 +42,7 @@ Options:
   --ref REF          Git ref/tag/branch to download in remote mode (default: main)
   --repo OWNER/REPO  GitHub repository in remote mode (default: ZreXoc/sec)
   --no-skill         Skip installing the Agent skill
-  --uninstall        Remove installed sec binary, data directory, and skill links/copies
+  --uninstall        Remove installer-managed files and links; leave other files untouched
   -h, --help         Show this help message
 EOF
 }
@@ -58,12 +58,12 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --bin-dir)
-      [ $# -ge 2 ] || { echo "install.sh: --bin-dir requires an argument" >&2; exit 2; }
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "install.sh: --bin-dir requires an argument" >&2; exit 2; }
       BIN_DIR="$2"
       shift 2
       ;;
     --skill-dir)
-      [ $# -ge 2 ] || { echo "install.sh: --skill-dir requires an argument" >&2; exit 2; }
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "install.sh: --skill-dir requires an argument" >&2; exit 2; }
       SKILL_DIR="$2"
       shift 2
       ;;
@@ -98,29 +98,286 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-TARGET_BIN="$BIN_DIR/sec"
+command -v python3 >/dev/null 2>&1 || { echo "install.sh: Python 3.8+ is required" >&2; exit 1; }
+
+manage_install() {
+  python3 - "$BIN_DIR/sec" "$DATA_DIR" "$SKILL_DIR" "$INSTALL_SKILL" "$@" <<'PY'
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+
+def destination(value):
+    path = Path(os.path.abspath(value))
+    return path.parent.resolve() / path.name
+
+
+def inside(path, root):
+    return path == root or root in path.parents
+
+
+def overlaps(left, right):
+    return inside(left, right) or inside(right, left)
+
+
+def attributes(path):
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def kind(info):
+    if info is None:
+        return None
+    return stat.S_IFMT(info.st_mode)
+
+
+def identity(path, expected=None):
+    # Never follow a replacement symlink, including one in an ancestor.
+    try:
+        if path.parent.resolve() != path.parent:
+            return None
+    except RuntimeError:  # Symlink loop on Python < 3.13.
+        return None
+    info = attributes(path)
+    if info is None:
+        return None
+    result = [kind(info), info.st_dev, info.st_ino]
+    if expected is not None and result != expected[:3]:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        with path.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        result += [stat.S_IMODE(info.st_mode), digest.hexdigest()]
+    elif stat.S_ISLNK(info.st_mode):
+        result.append(os.readlink(path))
+    return result
+
+
+def descendants(root, skip_bytecode=False):
+    for child in root.iterdir():
+        entry_kind = kind(child.lstat())
+        if skip_bytecode and entry_kind == stat.S_IFDIR and child.name == "__pycache__":
+            continue
+        yield child, entry_kind
+        if entry_kind == stat.S_IFDIR:
+            yield from descendants(child, skip_bytecode)
+
+
+def conflict(path):
+    raise ValueError(f"refusing to overwrite unmanaged path: {path}")
+
+
+def remove_empty(path):
+    try:
+        path.rmdir()
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        return False
+    return True
+
+
+def copy_file(source, path, launcher):
+    with source.open("rb") as src:
+        dst = path.open("xb")
+        try:
+            with dst:
+                if launcher:
+                    # Prevent Python from writing bytecode into the installed tree.
+                    dst.write(src.read().replace(b"python3 -c ", b"python3 -B -c "))
+                else:
+                    shutil.copyfileobj(src, dst)
+            path.chmod(0o755 if launcher else stat.S_IMODE(source.stat().st_mode) & 0o777)
+        except (OSError, KeyboardInterrupt):
+            path.unlink()
+            raise
+
+
+def manage():
+    bin_path, data, skill_path = map(destination, sys.argv[1:4])
+    with_skill = sys.argv[4] == "1"
+    mode = sys.argv[5]
+    uninstall = mode == "uninstall"
+    package = data / "sec"
+    manifest = data / ".sec-install.json"
+    if kind(attributes(data)) not in (None, stat.S_IFDIR):
+        conflict(data)
+
+    state = {"format": 1, "bin": str(bin_path), "skill": None, "data": None, "entries": {}}
+    manifest_kind = kind(attributes(manifest))
+    if manifest_kind is not None:
+        if manifest_kind != stat.S_IFREG:
+            conflict(manifest)
+        try:
+            with manifest.open(encoding="utf-8") as stream:
+                saved = json.load(stream)
+        except ValueError:
+            conflict(manifest)
+        if not isinstance(saved, dict) or saved.keys() != state.keys() or saved["format"] != 1:
+            conflict(manifest)
+        state = saved
+    elif uninstall:
+        print("No managed sec installation found.")
+        return
+
+    saved_bin = Path(state["bin"])
+    saved_skill = Path(state["skill"]) if state["skill"] is not None else None
+    if saved_bin != bin_path:
+        if uninstall:
+            print(f"No managed sec installation at {bin_path}.")
+            return
+        raise ValueError(f"sec is already managed at {saved_bin}; uninstall it first")
+    if with_skill and saved_skill is not None and saved_skill != skill_path and not uninstall:
+        raise ValueError(f"skill is already managed at {saved_skill}; uninstall it first")
+    selected_skill = with_skill and saved_skill in (None, skill_path)
+
+    if overlaps(bin_path, package) or overlaps(bin_path, manifest):
+        raise ValueError("binary destination overlaps installer data")
+    if selected_skill and any(overlaps(skill_path, path) for path in (package, manifest, bin_path)):
+        raise ValueError("skill destination overlaps the binary or installer data")
+
+    recorded = {Path(path): entry for path, entry in state["entries"].items()}
+    for path, entry in recorded.items():
+        if (
+            not isinstance(entry, list) or len(entry) < 3
+            or not path.is_absolute() or ".." in path.parts
+            or not (path == saved_bin or inside(path, package) or saved_skill is not None and inside(path, saved_skill))
+        ):
+            raise ValueError(f"invalid path in install manifest: {path}")
+    selected = {
+        path for path in recorded
+        if path == bin_path or inside(path, package) or selected_skill and inside(path, skill_path)
+    }
+    owned = {path for path in selected if identity(path, recorded[path]) == recorded[path]}
+
+    wanted = {}
+    if not uninstall:
+        repo = Path(sys.argv[6]).resolve()
+        sources = (repo / "bin/sec", repo / "sec", repo / "skills/sec")
+        targets = [bin_path]
+        if mode == "copy":
+            targets.append(package)
+        if selected_skill:
+            targets.append(skill_path)
+        for target in targets:
+            if any(overlaps(target, source) for source in sources):
+                raise ValueError(f"destination overlaps the source checkout: {target}")
+        wanted[bin_path] = (stat.S_IFLNK if mode == "symlink" else stat.S_IFREG, sources[0])
+        trees = [(package, sources[1])] if mode == "copy" else []
+        if selected_skill:
+            trees.append((skill_path, sources[2]))
+        for root, source in trees:
+            if mode == "symlink":
+                wanted[root] = (stat.S_IFLNK, source)
+                continue
+            if kind(attributes(source)) != stat.S_IFDIR:
+                raise ValueError(f"missing source directory: {source}")
+            wanted[root] = (stat.S_IFDIR, source)
+            for child, entry_kind in descendants(source, skip_bytecode=True):
+                if entry_kind not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+                    raise ValueError(f"unsupported source path: {child}")
+                wanted[root / child.relative_to(source)] = (entry_kind, child)
+        if selected_skill:
+            state["skill"] = str(skill_path)
+
+    # Preflight every destination before changing any managed files.
+    fresh = set()
+    for path, (entry_kind, _) in wanted.items():
+        current = None if path.parent in fresh else kind(attributes(path))
+        if current == stat.S_IFDIR == entry_kind:
+            continue
+        if current is not None and (
+            path not in owned or current == stat.S_IFDIR and any(
+                child not in owned for child, _ in descendants(path)
+            )
+        ):
+            conflict(path)
+        if entry_kind == stat.S_IFDIR:
+            fresh.add(path)
+
+    entries = {str(path): recorded[path] for path in recorded if path not in selected or path in owned}
+    if not uninstall and attributes(data) is None:
+        data.mkdir(parents=True)
+        state["data"] = identity(data)
+
+    try:
+        # Descendants first; rmdir never removes files added by the user.
+        for path in sorted(owned, key=lambda path: len(path.parts), reverse=True):
+            entry_kind = recorded[path][0]
+            if entry_kind == stat.S_IFDIR and wanted.get(path, (None,))[0] == stat.S_IFDIR:
+                continue
+            if entry_kind == stat.S_IFDIR:
+                if not remove_empty(path) and not uninstall:
+                    continue
+            else:
+                path.unlink()
+            entries.pop(str(path))
+
+        for path, (entry_kind, source) in wanted.items():
+            if entry_kind == stat.S_IFDIR:
+                if attributes(path) is not None:
+                    continue
+                path.mkdir(parents=path == package or path == skill_path)
+            else:
+                if path == bin_path or path == skill_path:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                if entry_kind == stat.S_IFLNK:
+                    target = os.readlink(source) if path not in (bin_path, skill_path) else source
+                    path.symlink_to(target)
+                else:
+                    copy_file(source, path, launcher=path == bin_path)
+            entries[str(path)] = identity(path)
+    finally:
+        state["entries"] = entries
+        if uninstall and not entries:
+            manifest.unlink()
+            if state["data"] is not None and identity(data, state["data"]) == state["data"]:
+                remove_empty(data)
+        else:
+            if uninstall and selected_skill:
+                state["skill"] = None
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data, delete=False) as stream:
+                tmp = Path(stream.name)
+                try:
+                    json.dump(state, stream)
+                    stream.close()
+                    tmp.replace(manifest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+
+    if uninstall:
+        print("Removed managed sec installation files.")
+        return
+    details = f"-> {sources[0]}" if mode == "symlink" else f"(package: {package})"
+    print(f"Installed binary ({mode}): {bin_path} {details}")
+    if selected_skill:
+        suffix = f" -> {repo / 'skills/sec'}" if mode == "symlink" else ""
+        print(f"Installed skill ({mode}): {skill_path}{suffix}")
+
+
+if sys.version_info < (3, 8):
+    sys.exit("install.sh: Python 3.8+ is required")
+
+try:
+    manage()
+except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+    sys.exit(f"install.sh: {exc}")
+PY
+}
 
 if [ "$UNINSTALL" -eq 1 ]; then
-  WAS_SYMLINK=0
-  [ -L "$TARGET_BIN" ] && WAS_SYMLINK=1
-  if [ -L "$TARGET_BIN" ] || [ -f "$TARGET_BIN" ]; then
-    rm -f "$TARGET_BIN"
-    echo "Removed $TARGET_BIN"
-  fi
-  if [ "$WAS_SYMLINK" -eq 0 ] && [ -d "$DATA_DIR/sec" ]; then
-    rm -rf "$DATA_DIR/sec"
-    rmdir "$DATA_DIR" 2>/dev/null || true
-    echo "Removed $DATA_DIR/sec"
-  fi
-  if [ "$INSTALL_SKILL" -eq 1 ]; then
-    if [ -L "$SKILL_DIR" ]; then
-      rm -f "$SKILL_DIR"
-      echo "Removed $SKILL_DIR"
-    elif [ -d "$SKILL_DIR" ]; then
-      rm -rf "$SKILL_DIR"
-      echo "Removed $SKILL_DIR"
-    fi
-  fi
+  manage_install uninstall
   exit 0
 fi
 
@@ -159,49 +416,7 @@ else
   [ -n "$MODE" ] || MODE="symlink"
 fi
 
-mkdir -p "$BIN_DIR"
-if [ -L "$TARGET_BIN" ] || [ -f "$TARGET_BIN" ]; then
-  rm -f "$TARGET_BIN"
-elif [ -d "$TARGET_BIN" ]; then
-  echo "install.sh: refusing to overwrite directory at $TARGET_BIN" >&2
-  exit 1
-fi
-
-if [ "$MODE" = "symlink" ]; then
-  ln -s "$REPO_DIR/bin/sec" "$TARGET_BIN"
-  echo "Installed binary ($MODE): $TARGET_BIN -> $REPO_DIR/bin/sec"
-else
-  cp -L "$REPO_DIR/bin/sec" "$TARGET_BIN"
-  chmod 755 "$TARGET_BIN"
-  mkdir -p "$DATA_DIR"
-  rm -rf "$DATA_DIR/sec"
-  cp -R "$REPO_DIR/sec" "$DATA_DIR/sec"
-  find "$DATA_DIR/sec" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
-  echo "Installed binary ($MODE): $TARGET_BIN (package: $DATA_DIR/sec)"
-fi
-
-if [ "$INSTALL_SKILL" -eq 1 ]; then
-  mkdir -p "$(dirname -- "$SKILL_DIR")"
-  if [ -L "$SKILL_DIR" ]; then
-    rm -f "$SKILL_DIR"
-  elif [ -d "$SKILL_DIR" ]; then
-    rm -rf "$SKILL_DIR"
-  elif [ -e "$SKILL_DIR" ]; then
-    rm -f "$SKILL_DIR"
-  fi
-
-  if [ "$MODE" = "symlink" ]; then
-    ln -s "$REPO_DIR/skills/sec" "$SKILL_DIR"
-    echo "Installed skill ($MODE):  $SKILL_DIR -> $REPO_DIR/skills/sec"
-  else
-    cp -R "$REPO_DIR/skills/sec" "$SKILL_DIR"
-    echo "Installed skill ($MODE):     $SKILL_DIR"
-  fi
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "Warning: 'python3' is not in PATH. sec requires Python 3.8+." >&2
-fi
+manage_install "$MODE" "$REPO_DIR"
 
 _install_hint() {
   case "$(uname -s 2>/dev/null || echo Unknown)" in

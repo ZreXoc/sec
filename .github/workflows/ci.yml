@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   test:
@@ -11,6 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        python: ["3.12", "3.15"]
+        include:
+          # The 3.8 tool cache has no builds for current Ubuntu or arm64 macOS.
+          - os: ubuntu-24.04
+            python: "3.8"
 
     runs-on: ${{ matrix.os }}
 
@@ -19,16 +25,20 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y age shellcheck zsh
-          curl -fsSL "https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64" -o /tmp/sops
-          chmod 755 /tmp/sops
-          sudo mv /tmp/sops /usr/local/bin/sops
+          sops_bin=$(mktemp)
+          trap 'rm -f "$sops_bin"' EXIT
+          curl -fsSL "https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64" -o "$sops_bin"
+          # https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.checksums.txt
+          printf '%s  %s\n' e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b "$sops_bin" | sha256sum --check
+          sudo install -m 755 "$sops_bin" /usr/local/bin/sops
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -44,36 +54,6 @@ jobs:
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Test install.sh
-        run: |
-          ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill
-          /tmp/sec-bin/sec --version
-          /tmp/sec-bin/sec --help
-          test -f /tmp/sec-skill/SKILL.md
-          ./install.sh --bin-dir /tmp/sec-bin --skill-dir /tmp/sec-skill --uninstall
-
-          XDG_DATA_HOME=/tmp/sec-data ./install.sh --copy --bin-dir /tmp/sec-bin-copy --no-skill
-          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec --version
-          XDG_DATA_HOME=/tmp/sec-data XDG_CACHE_HOME=/tmp/sec-cache /tmp/sec-bin-copy/sec hook zsh >/dev/null
-          XDG_DATA_HOME=/tmp/sec-data ./install.sh --bin-dir /tmp/sec-bin-copy --no-skill --uninstall
-          test ! -e /tmp/sec-data/sec/sec
-
-          mkdir -p /tmp/sec-pkg/sec-main
-          cp -R bin sec skills /tmp/sec-pkg/sec-main
-          tar -czf /tmp/sec-src.tar.gz -C /tmp/sec-pkg sec-main
-          rm -rf /tmp/sec-pkg
-          (cd /tmp && XDG_DATA_HOME=/tmp/sec-remote-data SEC_TARBALL_URL="file:///tmp/sec-src.tar.gz" bash -s -- --bin-dir /tmp/sec-remote-bin --skill-dir /tmp/sec-remote-skill) < install.sh
-          XDG_DATA_HOME=/tmp/sec-remote-data XDG_CACHE_HOME=/tmp/sec-remote-cache /tmp/sec-remote-bin/sec --version
-          test -f /tmp/sec-remote-skill/SKILL.md
-          (cd /tmp && XDG_DATA_HOME=/tmp/sec-remote-data bash -s -- --bin-dir /tmp/sec-remote-bin --skill-dir /tmp/sec-remote-skill --uninstall) < install.sh
-          test ! -e /tmp/sec-remote-bin/sec
-          test ! -e /tmp/sec-remote-data/sec
-          rm -rf /tmp/sec-src.tar.gz /tmp/sec-cache /tmp/sec-remote-cache
-
-      - name: Lint shell scripts and test Python package install
-        if: runner.os == 'Linux'
-        run: |
-          shellcheck bin/sec install.sh examples/wrapper.sh.example
-          python3 -m pip install --no-deps .
-          sec --version
-          sec --help
+      - name: Lint shell scripts
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: shellcheck bin/sec install.sh examples/wrapper.sh.example

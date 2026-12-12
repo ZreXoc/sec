@@ -38,6 +38,8 @@ curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -
 curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
 ```
 
+安装器需要 `python3`。升级和卸载时只处理安装记录中仍匹配的文件；若旧版安装没有记录，请先将旧入口、包和 Skill 移到备份位置。自定义目录时，卸载需沿用安装时的路径和 `XDG_DATA_HOME`。
+
 ### PyPI / 包管理器安装
 
 ```bash
@@ -99,6 +101,18 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 ```
 
 命令内引用 `$VAR` 时需放在单引号 `sh -c '...'` 中，让变量在 `sec run` 注入后的子进程内展开。
+
+### 检查注入范围与有效期
+
+```bash
+sec explain worker --json       # 键名、来源组、链接路径、状态；不输出值
+sec ls --expired                # 已过期
+sec ls worker --expires-within 7d  # 仍有效、未来 7 天内到期，含链接继承
+sec run --strict worker -- my-agent
+sec import --strict ops .env --dry-run
+```
+
+全库筛选按原始分组列出，指定组时展开链接。筛选需要解密，不能与 `--no-decrypt` 同用。`run --strict` 在未选中任何键、有空值或过期键时拒绝启动；默认模式仅跳过过期键。`import --strict` 仅接受简单的单行字面量赋值，遇到不支持的语法、空值或缺失的指定键会在写入前报错，不执行 shell 表达式。
 
 ### 组合分组与跨组链接（`sec link`）
 
@@ -166,14 +180,15 @@ eval "$(sec env llm)"
 | 命令 | 用途 |
 | --- | --- |
 | `sec init [--force]` | 生成 `age` 密钥对、`.sops.yaml` 与初始加密文件 |
-| `sec ls [group] [--json] [--no-decrypt]` | 列出分组、键名与注释（不输出密钥值） |
+| `sec ls [group] [--json] [--no-decrypt] [--expired \| --expires-within TIME]` | 列出分组、键名与注释（不输出密钥值） |
+| `sec explain <targets> [--json]` | 预览实际选择和跳过的键及其来源 |
 | `sec set <group> <KEY> [-m "注释"] [-e TIME]` | 新增或轮换密钥、注释与过期时间（`sec ls` 显示 `(11h59min)` / `(expired)`；过期后保留变量但不再注入环境变量） |
 | `sec unset <group> <KEY> \| --expired [group] [--dry-run] [-y]` | 删除单个密钥（或 `group.KEY`），或一键清理过期密钥并同步清理空分组与悬空链接 |
 | `sec link [<group> [<targets...>]] \| -d <group> [<targets...>]` | 将指定键或整组链接到目标分组（不重复存储密文值） |
-| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
+| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite] [--strict]` | 从 `.env` 或 shell 文件批量导入 `KEY=VALUE` |
 | `sec edit` | 调用 `$EDITOR` 与 `sops` 直接编辑密文 |
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | 复制密钥到剪贴板，可选 `N` 秒后自动清空 |
-| `sec run <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
+| `sec run [--strict] <targets> -- <cmd...>` | 按需注入、剥离无关受管密钥并对输出脱敏 |
 | `sec exec <targets> -- <cmd...>` | 剥离无关受管密钥后直接 `execvpe` 透传 |
 | `sec shim [<tool> <targets> \| -d <tool>]` | 在 `~/.local/bin` 中创建、列出或删除 `$PATH` 包装脚本（自动注入后 `exec` 原命令） |
 | `sec env [--export \| --unset] [targets]` | 输出供 `eval "$(...)"` 使用的 `export`/`unset` 语句（裸命令仅限 `direnv` `.envrc`） |
@@ -196,13 +211,17 @@ eval "$(sec env llm)"
 
 ## 依赖
 
-- Python 3.8+（仅标准库）
-- `sops`
+- Python 3.8+（仅标准库；从 Git 或 sdist 构建需要 3.9+）
+- `sops`（建议 3.13.3 或更新版本）
 - `age`（`age-keygen`）
 - 可选剪贴板工具（用于 `sec get -c`）：`wl-copy`（`--ttl` 需 `wl-paste`）、`pbcopy`、`xclip` 或 `xsel`
 - 可选 `direnv`（用于项目级 `.envrc` 自动加载）
 
 ## 安全模型
+
+- 键名全库唯一，`all` 是保留的选择器。`sec clear` 无参数时也会清除本次 Hook 通过 `sec use` 导出、后来从库中删除的键。
+- `sec` 写操作使用协作锁；密文副本通过校验后才原子替换原库。直接调用 SOPS 或同步软件不会遵守此锁。批量修改和交互编辑使用 SOPS 的临时明文编辑文件；可将 `TMPDIR` 指向私有内存文件系统。
+- 注入子进程前会移除继承的 `SOPS_AGE_KEY`。脱敏按字节匹配原文、标准百分号编码和标准 Base64，短值也会匹配，可能影响正常日志；不能覆盖任意变换或分散在不同输出流中的片段。
 
 - 密文保存于 `~/.config/secrets/env.sops.yaml`，由 `sops` 结合 `~/.config/sops/age/keys.txt`（`0600`）加解密。
 - `sec run` 与 `sec exec` 在内存中解密，从子进程环境中移除所有未选中的受管密钥，仅注入本次请求的变量。

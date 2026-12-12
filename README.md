@@ -38,6 +38,8 @@ curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -
 curl -fsSL https://raw.githubusercontent.com/ZreXoc/sec/main/install.sh | bash -s -- --uninstall
 ```
 
+The installer requires `python3`. Upgrades and uninstall only replace or remove recorded, unchanged files. Move legacy installations without an ownership record to a backup first. Reuse the original custom paths and `XDG_DATA_HOME` when uninstalling.
+
 ### PyPI / Git package install
 
 ```bash
@@ -99,6 +101,18 @@ sec run ops -- sh -c 'deploy --token "$DEPLOY_KEY"'
 ```
 
 Wrap commands that read `$VAR` inside `sh -c '...'` with single quotes so variable expansion happens in the child process after `sec run` injects the secret.
+
+### Preview scope and expiration
+
+```bash
+sec explain worker --json          # names, sources, link paths and status, never values
+sec ls --expired
+sec ls worker --expires-within 7d  # still active, including inherited keys
+sec run --strict worker -- my-agent
+sec import --strict ops .env --dry-run
+```
+
+Expiry filters require decryption. They list direct owners across the store or expand links for a specified group. `run --strict` refuses to start on an empty selection, empty values or expired keys. By default expired keys are skipped. `import --strict` accepts simple, single-line literal assignments and rejects unsupported syntax, empty values and missing requested keys before writing. It never evaluates shell expressions.
 
 ### Composite Groups (`sec link`)
 
@@ -166,14 +180,15 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 | Command | Purpose |
 | --- | --- |
 | `sec init [--force]` | Create `age` keypair, `.sops.yaml`, and starter encrypted file |
-| `sec ls [group] [--json] [--no-decrypt]` | List groups, key names, and comments |
+| `sec ls [group] [--json] [--no-decrypt] [--expired \| --expires-within TIME]` | List groups, key names, and comments |
+| `sec explain <targets> [--json]` | Preview selected and skipped keys and their sources |
 | `sec set <group> <KEY> [-m "comment"] [-e TIME]` | Add or rotate a key, comment, or expiry (`sec ls` shows `(11h59min)` / `(expired)`; expired keys stay stored but are skipped during env injection) |
 | `sec unset <group> <KEY> \| --expired [group] [--dry-run] [-y]` | Remove one key (or `group.KEY`) or batch-prune expired keys and clean empty groups/links |
 | `sec link [<group> [<targets...>]] \| -d <group> [<targets...>]` | Link keys or groups into a composite group without duplicating values |
-| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite]` | Bulk import `KEY=VALUE` lines from a file or stdin |
+| `sec import <group> <file> [--keys K1,K2] [--dry-run] [--overwrite] [--strict]` | Bulk import `KEY=VALUE` lines from a file or stdin |
 | `sec edit` | Edit encrypted YAML in `$EDITOR` via `sops` |
 | `sec get -c [--ttl N] <KEY \| group.KEY>` | Copy secret to clipboard, optionally clearing after `N` seconds |
-| `sec run <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
+| `sec run [--strict] <targets> -- <cmd...>` | Inject selected keys, scrub others, and redact `stdout`/`stderr` |
 | `sec exec <targets> -- <cmd...>` | Direct `execvpe` passthrough with scoped keys |
 | `sec shim [<tool> <targets> \| -d <tool>]` | Wrap CLIs in `~/.local/bin` so they `exec` the real binary with scoped keys |
 | `sec env [--export \| --unset] [targets]` | Print `export`/`unset` lines for `eval "$(...)"` (bare form restricted to `direnv` `.envrc`) |
@@ -196,13 +211,17 @@ Sync `~/.config/secrets/.sops.yaml` and `~/.config/secrets/env.sops.yaml` via yo
 
 ## Requirements
 
-- Python 3.8+ (stdlib only)
-- `sops`
+- Python 3.8+ (stdlib only; building from Git or sdist requires 3.9+)
+- `sops` (3.13.3 or newer recommended)
 - `age` (`age-keygen`)
 - Optional clipboard tool for `sec get -c`: `wl-copy` (and `wl-paste` for `--ttl`), `pbcopy`, `xclip`, or `xsel`
 - Optional `direnv` for project `.envrc` integration
 
 ## Security Model
+
+- Key names are globally unique; `all` is reserved. Bare `sec clear` also unsets keys exported by this hook via `sec use` and subsequently deleted from the store.
+- Writers use an advisory lock and atomically replace the store after validating a staged encrypted copy. Direct SOPS edits and sync tools do not honor the lock. Batch changes and interactive edits use SOPS's temporary plaintext editor file; set `TMPDIR` to a private memory-backed filesystem if needed.
+- Scoped children do not inherit the inline `SOPS_AGE_KEY`. Redaction matches literal bytes, standard percent encoding and standard Base64, including short values that may also occur in normal logs. It cannot cover arbitrary transformations or fragments split across different streams.
 
 - Secrets are stored encrypted in `~/.config/secrets/env.sops.yaml` using `sops` and an `age` keypair at `~/.config/sops/age/keys.txt` (`0600`).
 - `sec run` and `sec exec` decrypt into memory, strip all unselected managed keys from the child environment, and inject only requested variables.

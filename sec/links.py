@@ -2,14 +2,7 @@
 
 from __future__ import annotations
 
-import os
-
-from .common import (
-    LINKS_SECTION,
-    clear_section_entry,
-    die,
-    set_section_entry,
-)
+from .common import die
 
 
 def parse_link_value(raw: str) -> list[str]:
@@ -60,70 +53,55 @@ def expand_group_targets(
     group: str,
     groups: dict[str, dict[str, str]],
     links: dict[str, list[str]],
-    _stack: tuple[str, ...] = (),
+    *,
+    cache=None,
+    paths=None,
+    skip_invalid=False,
 ) -> dict[str, str]:
-    """Resolve linked targets recursively and overlay direct keys owned by `group`."""
-    if group in _stack:
-        idx = _stack.index(group)
-        cycle = " -> ".join([*_stack[idx:], group])
-        die(f"cyclic group link detected: {cycle}")
+    """Memoize completed groups only within this immutable graph snapshot."""
+    if cache is None:
+        cache = {}
+    stack = []
 
-    next_stack = (*_stack, group)
-    resolved: dict[str, str] = {}
+    def expand(name):
+        if name in cache:
+            return cache[name]
+        if name in stack:
+            cycle = " -> ".join(stack[stack.index(name):] + [name])
+            die(f"cyclic group link detected: {cycle}")
+        stack.append(name)
+        resolved = {}
+        for tok in links.get(name, ()):
+            source, dot, key = tok.partition(".")
+            sub = expand(source) if source in groups or source in links else None
+            if sub is None or (dot and key not in sub):
+                if skip_invalid:
+                    continue
+                die(f"dangling link target in group '{name}': {tok}")
+            if paths is not None:
+                for item in ([key] if dot else sub):
+                    paths[name, item] = [name, *paths[source, item]]
+            if dot:
+                resolved[key] = sub[key]
+            else:
+                resolved.update(sub)
+        direct = groups.get(name, {})
+        resolved.update(direct)
+        if paths is not None:
+            for key in direct:
+                paths[name, key] = [name]
+        stack.pop()
+        cache[name] = resolved
+        return resolved
 
-    for tok in links.get(group, ()):
-        if "." in tok:
-            t_grp, t_key = tok.split(".", 1)
-            if t_grp not in groups and t_grp not in links:
-                die(f"dangling link target in group '{group}': {tok}")
-            sub = expand_group_targets(t_grp, groups, links, next_stack)
-            if t_key not in sub:
-                die(f"dangling link target in group '{group}': {tok}")
-            resolved[t_key] = sub[t_key]
-        else:
-            if tok not in groups and tok not in links:
-                die(f"dangling link target in group '{group}': {tok}")
-            resolved.update(expand_group_targets(tok, groups, links, next_stack))
-
-    if group in groups:
-        resolved.update(groups[group])
-
-    return resolved
+    return expand(group)
 
 
-def expand_meta_group_keys(
-    group: str,
-    meta: dict[str, list[tuple[str, str]]],
-    links: dict[str, list[str]],
-) -> list[str]:
-    """Resolve ordered direct and linked key names for `group` using metadata."""
-    meta_map = {grp: {k: k for k, _ in items} for grp, items in meta.items()}
-    return list(expand_group_targets(group, meta_map, links).keys())
-
-
-def _resolve_keys_no_die(
-    group: str,
-    groups: dict[str, dict[str, str]],
-    links: dict[str, list[str]],
-    seen: tuple[str, ...] = (),
-) -> set[str]:
-    """Best-effort key lookup across `groups` and `links` without aborting on cycles."""
-    if group in seen:
-        return set()
-    next_seen = (*seen, group)
-    keys: set[str] = set()
-    for tok in links.get(group, ()):
-        if "." in tok:
-            t_grp, t_key = tok.split(".", 1)
-            if (t_grp in groups or t_grp in links) and t_key in _resolve_keys_no_die(
-                t_grp, groups, links, next_seen
-            ):
-                keys.add(t_key)
-        elif tok in groups or tok in links:
-            keys.update(_resolve_keys_no_die(tok, groups, links, next_seen))
-    if group in groups:
-        keys.update(groups[group].keys())
-    return keys
+def _valid_target(tok, groups, links, cache):
+    group, dot, key = tok.partition(".")
+    if group not in groups and group not in links:
+        return False
+    return not dot or key in expand_group_targets(group, groups, links, cache=cache, skip_invalid=True)
 
 
 def find_link_errors(
@@ -134,86 +112,45 @@ def find_link_errors(
     errors: list[str] = []
     cycle = find_link_cycle(links)
     if cycle is not None:
-        errors.append(f"cyclic group link detected: {' -> '.join(cycle)}")
+        return [f"cyclic group link detected: {' -> '.join(cycle)}"]
 
+    cache = {}
     for src_grp, targets in links.items():
         if not targets:
             errors.append(f"empty link definition for group '{src_grp}'")
             continue
         for tok in targets:
-            if "." in tok:
-                t_grp, t_key = tok.split(".", 1)
-                if (t_grp not in groups and t_grp not in links) or (
-                    t_key not in _resolve_keys_no_die(t_grp, groups, links, (src_grp,))
-                ):
-                    errors.append(f"dangling link target in group '{src_grp}': {tok}")
-            elif tok not in groups and tok not in links:
+            if not _valid_target(tok, groups, links, cache):
                 errors.append(f"dangling link target in group '{src_grp}': {tok}")
 
     return errors
 
 
-def set_group_links(
-    sec_file: os.PathLike[str] | str,
-    group: str,
-    targets: list[str],
-) -> None:
-    """Persist ordered link targets for `group` into `_sec_links`."""
-    set_section_entry(
-        sec_file,
-        LINKS_SECTION,
-        group,
-        format_link_value(targets),
-        err_label=f"links for {group}",
-    )
-
-
-def clear_group_links(sec_file: os.PathLike[str] | str, group: str) -> bool:
-    """Remove `group` from `_sec_links`, deleting `_sec_links` if it was the last entry."""
-    return clear_section_entry(
-        sec_file,
-        LINKS_SECTION,
-        group,
-        err_label=f"links for {group}",
-    )
-
-
 def prune_dangling_links(
-    sec_file: os.PathLike[str] | str,
     removed_keys: list[tuple[str, str]],
     groups: dict[str, dict[str, str]],
     links: dict[str, list[str]],
-) -> list[tuple[str, list[str]]]:
-    """Remove links invalidated by unsetting `removed_keys` and return (group, removed) pairs."""
+) -> dict[str, list[str]]:
+    """Calculate remaining links without modifying the store."""
     if not links:
-        return []
+        return {}
 
-    remaining_groups = {g: dict(m) for g, m in groups.items()}
+    remaining_groups = groups.copy()
     for group, key in removed_keys:
-        if group in remaining_groups:
-            remaining_groups[group].pop(key, None)
-            if not remaining_groups[group]:
-                del remaining_groups[group]
+        if remaining_groups[group] is groups[group]:
+            remaining_groups[group] = groups[group].copy()
+        del remaining_groups[group][key]
+        if not remaining_groups[group]:
+            del remaining_groups[group]
 
-    remaining_links = {g: list(t) for g, t in links.items()}
+    remaining_links = links.copy()
     changed = True
     while changed:
         changed = False
-        for src_grp in list(remaining_links.keys()):
-            kept: list[str] = []
-            for tok in remaining_links[src_grp]:
-                if "." in tok:
-                    t_grp, t_key = tok.split(".", 1)
-                    valid = (t_grp in remaining_groups or t_grp in remaining_links) and (
-                        t_key
-                        in _resolve_keys_no_die(
-                            t_grp, remaining_groups, remaining_links, (src_grp,)
-                        )
-                    )
-                else:
-                    valid = tok in remaining_groups or tok in remaining_links
-                if valid:
-                    kept.append(tok)
+        cache = {}
+        for src_grp in list(remaining_links):
+            kept = [tok for tok in remaining_links[src_grp]
+                    if _valid_target(tok, remaining_groups, remaining_links, cache)]
             if kept != remaining_links[src_grp]:
                 changed = True
                 if kept:
@@ -221,16 +158,4 @@ def prune_dangling_links(
                 else:
                     del remaining_links[src_grp]
 
-    pruned: list[tuple[str, list[str]]] = []
-    for src_grp, old_targets in links.items():
-        new_targets = remaining_links.get(src_grp, [])
-        if new_targets == old_targets:
-            continue
-        removed = [tok for tok in old_targets if tok not in new_targets]
-        if new_targets:
-            set_group_links(sec_file, src_grp, new_targets)
-        else:
-            clear_group_links(sec_file, src_grp)
-        if removed:
-            pruned.append((src_grp, removed))
-    return pruned
+    return remaining_links

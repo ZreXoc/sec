@@ -329,6 +329,56 @@ class LinkTests(SecTestCase):
         self.assertEqual(self.run_sec("link").stdout.strip(), "(no links configured)")
         self.assertEqual(self.run_sec("check").returncode, 0)
 
+    def test_explain_and_filters_follow_shared_link_paths(self):
+        self.init_store()
+        for args in (("set", "app", "OLD", "-e", "2020-01-01"),
+                     ("set", "app", "SOON", "-e", "12h"),
+                     ("set", "app", "LATER", "-e", "30d"),
+                     ("link", "left", "app"), ("link", "right", "app"),
+                     ("link", "top", "left", "right", "default")):
+            result = self.run_sec(*args, stdin_text="private-example-value")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        explanation = self.run_sec("explain", "top", "--json")
+        self.assertEqual(explanation.returncode, 0, explanation.stderr)
+        self.assertNotIn("private-example-value", explanation.stdout)
+        data = json.loads(explanation.stdout)
+        self.assertEqual((data["active"], data["skipped"]), (3, 1))
+        rows = {row["key"]: row for row in data["keys"]}
+        self.assertEqual(rows["OLD"]["status"], "expired")
+        self.assertEqual(rows["SOON"]["source"], "app")
+        self.assertEqual(rows["SOON"]["via"], ["top", "right", "app"])
+        text = self.run_sec("explain", "top.SOON,OLD").stdout
+        self.assertIn("top -> right -> app", text)
+        self.assertIn("1 active, 1 skipped", text)
+        for flags, expected in ((("--expired",), "OLD"), (("--expires-within", "7d"), "SOON")):
+            filtered = self.run_sec("ls", "top", "--json", *flags)
+            self.assertEqual([e["key"] for e in json.loads(filtered.stdout)["groups"]["top"]], [expected])
+            global_list = self.run_sec("ls", *flags).stdout
+            self.assertIn(expected, global_list)
+            self.assertNotIn("LATER", global_list)
+            self.assertNotIn("EXAMPLE_KEY", global_list)
+        for flags in (("--expired", "--no-decrypt"), ("--expires-within", "never"), ("--expires-within", "0m")):
+            self.assertNotEqual(self.run_sec("ls", *flags).returncode, 0)
+
+        for target in ("top", "OLD", "missing"):
+            refused = self.run_sec("run", "--strict", target, "--", "echo", "started")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+        ok = self.run_sec("run", "--strict", "top.SOON", "--", "echo", "started")
+        self.assertEqual(ok.stdout, "started\n")
+
+    def test_link_removal_prunes_only_invalid_downstream_targets(self):
+        self.init_store()
+        for args in (("import", "app", "-"), ("link", "mid", "app.A", "app.B"),
+                     ("link", "top", "mid.A", "mid.B"), ("link", "end", "top"),
+                     ("link", "-d", "mid", "A")):
+            result = self.run_sec(*args, stdin_text="A=first\nB=second\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_sec("link", "top").stdout.strip(), "top -> mid.B")
+        self.assertEqual(self.run_sec("link", "-d", "mid").returncode, 0)
+        self.assertEqual(self.run_sec("link").stdout.strip(), "(no links configured)")
+        self.assertEqual(self.run_sec("check").returncode, 0)
+
     def test_unset_prunes_dangling_links_and_check_catches_corruption(self) -> None:
         self.init_store()
         self.assertEqual(self.run_sec("set", "app", "K1", stdin_text="v1\n").returncode, 0)

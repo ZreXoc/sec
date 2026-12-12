@@ -40,7 +40,15 @@ def build_parser():
     p_ls.add_argument("group", nargs="?", help="Optional group filter")
     p_ls.add_argument("--json", action="store_true", help="Output JSON")
     p_ls.add_argument("--no-decrypt", action="store_true", help="Read encrypted file only without decrypting comments")
+    expiry_filter = p_ls.add_mutually_exclusive_group()
+    expiry_filter.add_argument("--expired", action="store_true", help="Only list expired keys")
+    expiry_filter.add_argument("--expires-within", metavar="DURATION", help="Only list active keys expiring within e.g. 7d")
     p_ls.set_defaults(func=_lazy("store", "cmd_ls"))
+
+    p_explain = sub.add_parser("explain", help="Show selected keys, source groups, link paths and status, never values")
+    p_explain.add_argument("targets", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_explain.add_argument("--json", action="store_true", help="Output JSON")
+    p_explain.set_defaults(func=_lazy("store", "cmd_explain"))
 
     p_edit = sub.add_parser("edit", help="Edit encrypted secrets file with sops")
     p_edit.set_defaults(func=_lazy("store", "cmd_edit"))
@@ -112,6 +120,7 @@ def build_parser():
     p_get.set_defaults(func=_lazy("clipboard", "cmd_get"))
 
     p_run = sub.add_parser("run", help="Run a command with selected secrets injected and stdout/stderr redacted")
+    p_run.add_argument("--strict", action="store_true", help="Refuse an empty selection or any expired or empty key")
     p_run.add_argument("targets", help="Comma-separated groups, keys, group.KEY, or 'all'")
     p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
     p_run.set_defaults(func=_lazy("runner", "cmd_run"))
@@ -137,6 +146,7 @@ def build_parser():
         help='Print unset lines to clear current shell via eval "$(sec env --unset [targets])"',
     )
     p_env.add_argument("targets", nargs="*", help="Comma-separated groups, keys, group.KEY, or 'all'")
+    p_env.add_argument("--track", action="store_true", help=argparse.SUPPRESS)
     p_env.set_defaults(func=_lazy("runner", "cmd_env"))
 
     p_hook = sub.add_parser("hook", help="Print shell wrapper, completions, and optional tool functions")
@@ -177,6 +187,7 @@ def build_parser():
     p_import.add_argument("--keys", help="Comma-separated subset of keys to import")
     p_import.add_argument("--dry-run", action="store_true", help="Show what would be imported without writing")
     p_import.add_argument("--overwrite", action="store_true", help="Overwrite existing keys in the target group")
+    p_import.add_argument("--strict", action="store_true", help="Reject unsupported assignments and missing requested keys")
     p_import.set_defaults(func=_lazy("mutate", "cmd_import"))
 
     p_link = sub.add_parser("link", help="List, add, or remove group/key link references")
@@ -206,10 +217,6 @@ def main(argv: list[str] | None = None) -> int:
             from .shell import cmd_shim_exec
 
             return cmd_shim_exec(raw_argv[1:])
-        if subcmd == "_edit-comment":
-            from .mutate import cmd_edit_comment
-
-            return cmd_edit_comment(raw_argv[1:])
         if subcmd == "hook":
             from .shell import try_fast_hook
 
@@ -222,4 +229,17 @@ def main(argv: list[str] | None = None) -> int:
             return run_exec(raw_argv[1], raw_argv[2:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    writing = args.subcommand in {"init", "set", "unset", "rm", "import", "edit"} or (
+        args.subcommand == "link" and (args.remove or args.targets)
+    )
+    if writing and not getattr(args, "dry_run", False):
+        from .transaction import write_lock
+
+        try:
+            with write_lock(initialize=args.subcommand == "init"):
+                return args.func(args)
+        except OSError as exc:
+            from .common import die
+
+            die(f"store update failed: {exc}")
     return args.func(args)

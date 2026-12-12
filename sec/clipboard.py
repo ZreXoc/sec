@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
-
-from .common import die, get_sec_file
-from .expiry import is_expired_iso
-from .links import expand_group_targets
-from .store import decrypt_all
+import time
 
 
-def copy_to_clipboard(value: str) -> str:
-    import shutil
-    import subprocess
+_CLEAR_COMMANDS = {
+    "wl-copy": (["wl-paste", "-n"], ["wl-copy", "--clear"]),
+    "pbcopy": (["pbpaste"], ["pbcopy"]),
+    "xclip": (["xclip", "-o", "-selection", "clipboard"], ["xclip", "-selection", "clipboard"]),
+    "xsel": (["xsel", "-ob"], ["xsel", "-bc"]),
+}
+
+
+def _clipboard_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("SOPS_AGE_KEY", None)
+    return env
+
+
+def copy_to_clipboard(value: str, *, require_reader: bool = False) -> str:
+    from .common import die
 
     candidates: list[tuple[str, list[str]]] = []
 
@@ -37,17 +50,27 @@ def copy_to_clipboard(value: str) -> str:
 
     if not candidates:
         die("no clipboard tool found (install wl-copy, xclip, xsel, or pbcopy)")
+    if require_reader:
+        candidates = [
+            (backend, cmd)
+            for backend, cmd in candidates
+            if shutil.which(_CLEAR_COMMANDS[backend][0][0])
+        ]
+        if not candidates:
+            die("--ttl requires a read-capable clipboard backend")
 
+    env = _clipboard_env()
+    data = value.encode("utf-8")
     last_err = ""
     for backend, cmd in candidates:
         # Clipboard daemons (wl-copy, xclip) fork and keep inherited FDs open;
         # redirect stdout/stderr to DEVNULL so subprocess.run does not block on EOF.
         proc = subprocess.run(
             cmd,
-            input=value,
-            text=True,
+            input=data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
         )
         if proc.returncode == 0:
             return backend
@@ -56,53 +79,45 @@ def copy_to_clipboard(value: str) -> str:
     return ""
 
 
-def schedule_clipboard_clear(backend: str, value: str, ttl: int) -> None:
-    import hashlib
-    import subprocess
+def _clear_if_unchanged(backend: str, ttl: int, expected: bytes) -> None:
+    read_cmd, clear_cmd = _CLEAR_COMMANDS[backend]
+    time.sleep(ttl)
+    try:
+        current = subprocess.run(read_cmd, capture_output=True)
+        if current.returncode == 0 and hashlib.sha256(current.stdout).digest() == expected:
+            subprocess.run(
+                clear_cmd, input=b"", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+    except OSError:
+        # The clipboard tool can disappear or become unavailable before the TTL.
+        return
 
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-    cleaner_script = (
-        "import hashlib, subprocess, sys, time\n"
-        "ttl = int(sys.argv[1])\n"
-        "backend = sys.argv[2]\n"
-        "expected = sys.argv[3]\n"
-        "time.sleep(ttl)\n"
-        "readers = {\n"
-        "    'wl-copy': ['wl-paste', '-n'],\n"
-        "    'pbcopy': ['pbpaste'],\n"
-        "    'xclip': ['xclip', '-o', '-selection', 'clipboard'],\n"
-        "    'xsel': ['xsel', '-ob'],\n"
-        "}\n"
-        "read_cmd = readers.get(backend)\n"
-        "if not read_cmd:\n"
-        "    sys.exit(0)\n"
-        "try:\n"
-        "    cur = subprocess.run(read_cmd, capture_output=True)\n"
-        "except OSError:\n"
-        "    sys.exit(0)\n"
-        "if cur.returncode != 0:\n"
-        "    sys.exit(0)\n"
-        "if hashlib.sha256(cur.stdout).hexdigest() != expected:\n"
-        "    sys.exit(0)\n"
-        "if backend == 'wl-copy':\n"
-        "    subprocess.run(['wl-copy', '--clear'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        "elif backend == 'pbcopy':\n"
-        "    subprocess.run(['pbcopy'], input=b'', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        "elif backend == 'xclip':\n"
-        "    subprocess.run(['xclip', '-selection', 'clipboard'], input=b'', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        "elif backend == 'xsel':\n"
-        "    subprocess.run(['xsel', '-bc'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-    )
-    subprocess.Popen(
-        [sys.executable, "-c", cleaner_script, str(ttl), backend, digest],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+
+def schedule_clipboard_clear(backend: str, value: str, ttl: int) -> None:
+    from .common import die
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).resolve()), backend, str(ttl)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_clipboard_env(),
+        )
+        assert proc.stdin is not None
+        # Send only a fixed-size digest, and keep it out of argv.
+        with proc.stdin as pipe:
+            pipe.write(hashlib.sha256(value.encode("utf-8")).digest())
+    except OSError:
+        die("copied to clipboard, but could not schedule clipboard clearing")
 
 
 def cmd_get(args) -> int:
+    from .common import VALID_GROUP_RE, VALID_KEY_RE, die, get_sec_file
+    from .expiry import is_expired_iso
+    from .store import decrypt_all, resolve_targets
+
     if args.ttl < 0:
         die("--ttl must be non-negative", code=2)
     if args.ttl > 0 and not args.clip:
@@ -129,15 +144,9 @@ def cmd_get(args) -> int:
 
     if "." in target:
         group, key = target.split(".", 1)
-        if group in groups and key in groups[group]:
-            val = groups[group][key]
-        elif group in links:
-            resolved = expand_group_targets(group, groups, links)
-            if key not in resolved:
-                die(f"unknown key: {target}")
-            val = resolved[key]
-        else:
+        if not VALID_GROUP_RE.fullmatch(group) or not VALID_KEY_RE.fullmatch(key):
             die(f"unknown key: {target}")
+        val = resolve_targets(target, groups, flat, links)[key]
     elif target in flat:
         key = target
         _, val = flat[target]
@@ -151,10 +160,13 @@ def cmd_get(args) -> int:
             print(f"sec: warning: {key} is expired", file=sys.stderr)
 
     if args.clip:
-        backend = copy_to_clipboard(val)
+        backend = copy_to_clipboard(val, require_reader=args.ttl > 0)
         if args.ttl > 0:
             schedule_clipboard_clear(backend, val, args.ttl)
-            print(f"Copied {key} to clipboard (clears in {args.ttl}s).", file=sys.stderr)
+            print(
+                f"Copied {key} to clipboard (scheduled: clears in {args.ttl}s if unchanged; not guaranteed).",
+                file=sys.stderr,
+            )
         else:
             print(f"Copied {key} to clipboard.", file=sys.stderr)
         return 0
@@ -162,3 +174,7 @@ def cmd_get(args) -> int:
     sys.stdout.write(val + "\n")
     sys.stdout.flush()
     return 0
+
+
+if __name__ == "__main__":
+    _clear_if_unchanged(sys.argv[1], int(sys.argv[2]), sys.stdin.buffer.read())

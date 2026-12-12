@@ -73,6 +73,53 @@ class ShellTests(SecTestCase):
             self.assertEqual(proc.stdout.strip(), "HOOK_OK")
             self.assertNotIn(tok_a, proc.stderr)
 
+    def test_hook_clears_deleted_exports_without_shadowing_shell_variables(self) -> None:
+        self.init_store()
+        values = {
+            "_sec_sub": "test-subcommand",
+            "_sec_out": "test-output\nexport DECOY=not-an-export",
+            "_sec_tracked": "test-track",
+        }
+        for name, value in values.items():
+            res = self.run_sec("set", "svc", name, stdin_text=value + "\n")
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        env = self.base_env.copy()
+        env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{env.get('PATH', '')}"
+        for shell_name in ("zsh", "bash"):
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            with self.subTest(shell=shell_name):
+                shell_store = self.sec_file.with_name(f"{shell_name}.sops.yaml")
+                shutil.copyfile(self.sec_file, shell_store)
+                script = (
+                    f'eval "$(command sec hook {shell_name})"\n'
+                    'sec use svc\n'
+                    'test "$_sec_sub" = test-subcommand\n'
+                    "test \"$_sec_out\" = 'test-output\nexport DECOY=not-an-export'\n"
+                    'test "$_sec_tracked" = test-track\n'
+                    'sec clear _sec_sub\n'
+                    'test -z "${_sec_sub+x}"\n'
+                    'test "${_sec_out+x}" = x\n'
+                    'export _sec_sub=manual DECOY=keep EXAMPLE_KEY=managed\n'
+                    'command sec unset svc _sec_sub\n'
+                    'command sec unset svc _sec_out\n'
+                    'command sec unset svc _sec_tracked\n'
+                    f'eval "$(command sec hook {shell_name})"\n'
+                    'sec clear\n'
+                    'test "$_sec_sub" = manual\n'
+                    'test "$DECOY" = keep\n'
+                    'test -z "${_sec_out+x}${_sec_tracked+x}${EXAMPLE_KEY+x}"\n'
+                )
+                proc = subprocess.run(
+                    [shell_path, "-eu", "-c", script],
+                    env=dict(env, SEC_FILE=str(shell_store)),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_shim_add_ls_rm_and_execution(self) -> None:
         self.init_store()
         tok_a = "shim-secret-alpha-111"
@@ -88,6 +135,7 @@ class ShellTests(SecTestCase):
         real_tool = real_dir / "mytool"
         real_tool.write_text(
             "#!/usr/bin/env sh\n"
+            'test -z "${SOPS_AGE_KEY+x}" || exit 98\n'
             'printf "A=%s B=%s ARGS=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}" "$*"\n',
             encoding="utf-8",
         )
@@ -110,16 +158,27 @@ class ShellTests(SecTestCase):
         self.assertIn("mytool", ls_res.stdout)
         self.assertIn("svc_a", ls_res.stdout)
 
+        duplicate_dir = self.root / "duplicate-bin"
+        duplicate = self.run_sec("shim", "mytool", "svc_b", "--bin-dir", str(duplicate_dir))
+        self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+        alias_dir = self.root / "aliased-bin"
+        alias_dir.mkdir()
+        (alias_dir / "mytool").symlink_to(duplicate_dir / "mytool")
+
         shim_env = self.base_env.copy()
         shim_env["TOKEN_B"] = tok_b
         shim_env["PATH"] = os.pathsep.join(
-            [str(shim_dir), str(SEC_BIN.parent), str(real_dir), shim_env.get("PATH", "")]
+            [
+                str(shim_dir), str(shim_dir), str(alias_dir), str(duplicate_dir),
+                str(SEC_BIN.parent), str(real_dir), shim_env.get("PATH", ""),
+            ]
         )
         run_tool = subprocess.run(
             [str(shim_dir / "mytool"), "--help", "-v"],
             env=shim_env,
             capture_output=True,
             text=True,
+            timeout=10,
         )
         self.assertEqual(run_tool.returncode, 0, run_tool.stderr)
         self.assertEqual(run_tool.stdout.strip(), f"A={tok_a} B= ARGS=--help -v")
@@ -127,11 +186,13 @@ class ShellTests(SecTestCase):
         # Graceful fallback when SEC_FILE is missing
         fallback_env = shim_env.copy()
         fallback_env["SEC_FILE"] = str(self.root / "missing.sops.yaml")
+        fallback_env["SOPS_AGE_KEY"] = "inline-test-value"
         run_fallback = subprocess.run(
             [str(shim_dir / "mytool"), "--plain"],
             env=fallback_env,
             capture_output=True,
             text=True,
+            timeout=10,
         )
         self.assertEqual(run_fallback.returncode, 0, run_fallback.stderr)
         self.assertEqual(run_fallback.stdout.strip(), f"A= B={tok_b} ARGS=--plain")
@@ -193,6 +254,7 @@ class ShellTests(SecTestCase):
         real_tool = real_dir / "mytool"
         real_tool.write_text(
             "#!/usr/bin/env sh\n"
+            'test -z "${SOPS_AGE_KEY+x}" || exit 98\n'
             'printf "A=%s B=%s ARGS=%s\\n" "${TOKEN_A:-}" "${TOKEN_B:-}" "$*"\n',
             encoding="utf-8",
         )
@@ -218,6 +280,53 @@ class ShellTests(SecTestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), f"A={tok_a} B= ARGS=--help -x")
+
+            fallback = subprocess.run(
+                [shell_path, "-eu", "-c", script + 'test "$SOPS_AGE_KEY" = inline-test-value\n'],
+                env=dict(
+                    env,
+                    SEC_FILE=str(self.root / "missing.sops.yaml"),
+                    SOPS_AGE_KEY="inline-test-value",
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertEqual(fallback.stdout.strip(), f"A= B={tok_b} ARGS=--help -x")
+
+    def test_hook_completes_explain_command_and_targets(self) -> None:
+        self.sec_file.parent.mkdir(parents=True)
+        self.sec_file.write_text("svc:\n  TOKEN_A: ENC[value]\nsops:\n", encoding="utf-8")
+        env = self.base_env.copy()
+        env["PATH"] = f"{SEC_BIN.parent}{os.pathsep}{env.get('PATH', '')}"
+        scripts = {
+            "bash": (
+                'COMP_WORDS=(sec exp); COMP_CWORD=1; _sec_complete\n'
+                'printf "%s\\n" "${COMPREPLY[@]}"\n'
+                'COMP_WORDS=(sec explain svc); COMP_CWORD=2; _sec_complete\n'
+                'printf "%s\\n" "${COMPREPLY[@]}"\n'
+            ),
+            "zsh": (
+                '_describe() { printf "%s\\n" "${subcmds[@]%%:*}"; }\n'
+                'compadd() { printf "%s\\n" "${targets[@]}"; }\n'
+                'words=(sec exp); CURRENT=2; _sec\n'
+                'words=(sec explain svc); CURRENT=3; _sec\n'
+            ),
+        }
+        for shell_name, script in scripts.items():
+            shell_path = shutil.which(shell_name)
+            if not shell_path:
+                continue
+            with self.subTest(shell=shell_name):
+                proc = subprocess.run(
+                    [shell_path, "-eu", "-c", f'eval "$(command sec hook {shell_name})"\n' + script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("explain", proc.stdout.splitlines())
+                self.assertIn("svc", proc.stdout.splitlines())
 
     def test_hook_targets_completion_and_cli_fast_paths(self) -> None:
         self.init_store()

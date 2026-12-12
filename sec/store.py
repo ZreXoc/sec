@@ -3,28 +3,27 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 from .common import (
     AGE_PUB_RE,
-    EXPIRES_LINE_RE,
     EXPIRES_SECTION,
-    GROUP_RE,
-    KEY_RE,
     LINKS_SECTION,
     RESERVED_GROUPS,
-    SECTION_KV_RE,
+    VALID_GROUP_RE,
+    VALID_KEY_RE,
     die,
     get_age_key_file,
     get_sec_file,
-    parse_raw_section_keys,
     sops_env,
 )
 from .expiry import (
+    filter_expired_selected,
     format_expiry_tag,
     is_expired_iso,
+    parse_duration,
     parse_iso_utc,
-    parse_raw_expiry_keys,
 )
 from .links import (
     expand_group_targets,
@@ -61,8 +60,7 @@ def generate_age_keypair(age_key_file) -> None:
     import subprocess
     import tempfile
 
-    age_key_file.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(age_key_file.parent, 0o700)
+    age_key_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     if not shutil.which("age-keygen"):
         die("'age-keygen' not found in PATH; install 'age' first")
@@ -84,97 +82,136 @@ def generate_age_keypair(age_key_file) -> None:
     os.chmod(age_key_file, 0o600)
 
 
-def _unquote_yaml_scalar(raw: str) -> str:
-    val = raw.strip()
-    if len(val) >= 2 and (
-        (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
-    ):
-        return val[1:-1]
-    return val
+_YAML_ENTRY_RE = re.compile(
+    r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^ :][^:]*?)):(?:[ \t]+|$)(.*)$"""
+)
+_YAML_QUOTED_END = {
+    '"': re.compile(r'(?:[^"\\]|\\.)*"'),
+    # Never backtrack into the first half of an escaped quote pair.
+    "'": re.compile(r"(?:[^']|'')*'(?!')"),
+}
+
+
+def _parse_link_targets(value: str) -> list[str] | None:
+    targets = parse_link_value(value)
+    for target in targets:
+        group, dot, key = target.partition(".")
+        if not VALID_GROUP_RE.fullmatch(group) or (dot and not VALID_KEY_RE.fullmatch(key)):
+            return None
+    return targets
+
+
+def _parse_yaml_metadata(text: str) -> tuple[
+    dict[str, list[tuple[str, str]]],
+    dict[str, str],
+    dict[str, list[str]],
+    dict[str, list[str]],
+]:
+    meta: dict[str, list[tuple[str, str]]] = {}
+    expires: dict[str, str] = {}
+    links: dict[str, list[str]] = {}
+    section_keys: dict[str, list[str]] = {EXPIRES_SECTION: [], LINKS_SECTION: []}
+    current_group: str | None = None
+    entry_indent: int | None = None
+    quote_end: re.Pattern[str] | None = None
+    pending_comments: list[tuple[int, str]] = []
+
+    # SOPS emits block mappings. Read only direct entries, skipping nested
+    # lines (possibly block scalar content) and continuations of quoted values.
+    # str.splitlines() also splits Unicode characters that can be scalar data.
+    for raw_line in text.split("\n"):
+        raw_line = raw_line.rstrip("\r")
+        if quote_end is not None:
+            if quote_end.match(raw_line):
+                quote_end = None
+            continue
+
+        content = raw_line.lstrip(" ")
+        indent = len(raw_line) - len(content)
+        if not content.strip():
+            pending_comments.clear()
+            continue
+        if content.startswith("#"):
+            if current_group in meta and indent and (entry_indent is None or indent == entry_indent):
+                comment = content[1:].strip()
+                if comment and not comment.startswith("ENC["):
+                    pending_comments.append((indent, comment))
+            continue
+
+        if indent == 0:
+            current_group = None
+            entry_indent = None
+            pending_comments.clear()
+        elif current_group is None:
+            continue
+        elif entry_indent is None:
+            entry_indent = indent
+        elif indent != entry_indent:
+            pending_comments.clear()
+            continue
+
+        entry = _YAML_ENTRY_RE.match(content)
+        if not entry:
+            pending_comments.clear()
+            continue
+        double_name, single_name, plain_name, value = entry.groups()
+        name = double_name or single_name or (plain_name or "").rstrip()
+        value = value.rstrip()
+        quoted = bool(value and value[0] in _YAML_QUOTED_END)
+        if quoted:
+            end = _YAML_QUOTED_END[value[0]]
+            closing = end.match(value, 1)
+            if closing is None:
+                quote_end = end
+                value = ""
+            else:
+                value = value[1 : closing.end() - 1]
+        elif value.startswith("#"):
+            value = ""
+        else:
+            value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
+
+        if indent == 0:
+            if name == "sops":
+                break
+            if VALID_GROUP_RE.fullmatch(name) and not quoted and value in ("", "{}"):
+                current_group = name
+                if name not in RESERVED_GROUPS:
+                    meta.setdefault(name, [])
+        elif current_group == EXPIRES_SECTION:
+            if VALID_KEY_RE.fullmatch(name):
+                section_keys[EXPIRES_SECTION].append(name)
+                if value and not value.startswith("ENC[") and parse_iso_utc(value) is not None:
+                    expires[name] = value
+        elif current_group == LINKS_SECTION:
+            if VALID_GROUP_RE.fullmatch(name) and name not in RESERVED_GROUPS:
+                section_keys[LINKS_SECTION].append(name)
+                if value and not value.startswith("ENC["):
+                    targets = _parse_link_targets(value)
+                    if targets is not None:
+                        links[name] = targets
+        elif VALID_KEY_RE.fullmatch(name):
+            desc = "; ".join(comment for level, comment in pending_comments if level == indent)
+            meta[current_group].append((name, desc))
+        pending_comments.clear()
+
+    return meta, expires, links, section_keys
 
 
 def parse_yaml_meta_and_extras_text(
     text: str,
 ) -> tuple[dict[str, list[tuple[str, str]]], dict[str, str], dict[str, list[str]]]:
     """Extract group metadata (excluding reserved sections), plaintext expirations, and plaintext links."""
-    meta: dict[str, list[tuple[str, str]]] = {}
-    expires: dict[str, str] = {}
-    links: dict[str, list[str]] = {}
-    current_group: str | None = None
-    pending_comments: list[str] = []
-
-    for raw_line in text.splitlines():
-        if raw_line.rstrip() == "sops:":
-            break
-        stripped = raw_line.strip()
-        if not stripped:
-            pending_comments.clear()
-            continue
-        if stripped.startswith("#"):
-            comment_text = stripped.lstrip("#").strip()
-            if (
-                current_group is not None
-                and current_group not in (EXPIRES_SECTION, LINKS_SECTION)
-                and comment_text
-                and not comment_text.startswith("ENC[")
-            ):
-                pending_comments.append(comment_text)
-            continue
-
-        # Top-level group header
-        if not raw_line[0].isspace():
-            m_grp = GROUP_RE.match(raw_line)
-            if m_grp:
-                current_group = m_grp.group(1)
-                if current_group == "sops":
-                    break
-                if current_group not in (EXPIRES_SECTION, LINKS_SECTION):
-                    meta.setdefault(current_group, [])
-            else:
-                current_group = None
-            pending_comments.clear()
-            continue
-
-        # Indented entry inside reserved metadata sections or user group
-        if current_group == EXPIRES_SECTION:
-            m_exp = EXPIRES_LINE_RE.match(raw_line)
-            if m_exp:
-                exp_key = m_exp.group(1) or m_exp.group(2) or m_exp.group(3)
-                exp_val = _unquote_yaml_scalar(m_exp.group(4))
-                if exp_val and not exp_val.startswith("ENC["):
-                    expires[exp_key] = exp_val
-            continue
-
-        if current_group == LINKS_SECTION:
-            m_lnk = SECTION_KV_RE.match(raw_line)
-            if m_lnk:
-                lnk_grp = m_lnk.group(1) or m_lnk.group(2) or m_lnk.group(3)
-                lnk_val = _unquote_yaml_scalar(m_lnk.group(4))
-                if not lnk_val.startswith("ENC["):
-                    links[lnk_grp] = parse_link_value(lnk_val)
-            continue
-
-        if current_group is not None:
-            m_key = KEY_RE.match(raw_line)
-            if m_key:
-                key = m_key.group(1) or m_key.group(2) or m_key.group(3)
-                desc = "; ".join(pending_comments)
-                meta[current_group].append((key, desc))
-                pending_comments.clear()
-
+    meta, expires, links, _ = _parse_yaml_metadata(text)
     return meta, expires, links
 
 
-def parse_yaml_meta_text(text: str) -> dict[str, list[tuple[str, str]]]:
-    """Extract group names, key names, and non-ENC comments from YAML text (ignores values)."""
-    return parse_yaml_meta_and_extras_text(text)[0]
-
-
-def parse_yaml_meta(path) -> dict[str, list[tuple[str, str]]]:
-    """Read group/key names and plaintext comments from YAML without decrypting."""
+def read_metadata(path):
+    """Read names and encrypted link group headers in one pass, without decryption."""
     if not path.exists():
         die(f"secrets file not found: {path}")
-    return parse_yaml_meta_text(path.read_text(encoding="utf-8"))
+    meta, _, _, sections = _parse_yaml_metadata(path.read_text(encoding="utf-8"))
+    return meta, set(sections[LINKS_SECTION])
 
 
 def decrypt_all(
@@ -201,13 +238,12 @@ def decrypt_all(
         text=True,
     )
     if proc.returncode != 0:
-        err = proc.stderr.strip() or f"sops exited with {proc.returncode}"
-        die(f"failed to decrypt {sec_file}: {err}")
+        die(f"failed to decrypt {sec_file}: sops exited with {proc.returncode}")
 
     try:
         raw_data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        die(f"invalid decrypted JSON from sops: {exc}")
+        die(f"invalid decrypted JSON from sops at line {exc.lineno}, column {exc.colno}")
 
     if not isinstance(raw_data, dict):
         die("unexpected top-level structure in secrets file (expected mapping)")
@@ -222,24 +258,41 @@ def decrypt_all(
         if not isinstance(raw_exp, dict):
             die(f"reserved section '{EXPIRES_SECTION}' must map key names to timestamps")
         for ek, ev in raw_exp.items():
-            expires[str(ek)] = "" if ev is None else str(ev)
+            if not VALID_KEY_RE.fullmatch(ek):
+                die(f"invalid key name in '{EXPIRES_SECTION}'")
+            if not isinstance(ev, str):
+                die(f"expiration timestamp for {ek} must be a string")
+            expires[ek] = ev
 
     if LINKS_SECTION in raw_data:
         raw_links = raw_data[LINKS_SECTION]
         if not isinstance(raw_links, dict):
             die(f"reserved section '{LINKS_SECTION}' must map group names to link targets")
         for lg, lv in raw_links.items():
-            links[str(lg)] = parse_link_value("" if lv is None else str(lv))
+            if not VALID_GROUP_RE.fullmatch(lg) or lg in RESERVED_GROUPS:
+                die(f"invalid group name in '{LINKS_SECTION}'")
+            if not isinstance(lv, str):
+                die(f"link targets for {lg} must be a string")
+            targets = _parse_link_targets(lv)
+            if targets is None:
+                die(f"invalid link target in group '{lg}'")
+            links[lg] = targets
 
     for group, mapping in raw_data.items():
         if group in RESERVED_GROUPS:
             continue
+        if not VALID_GROUP_RE.fullmatch(group):
+            die("invalid group name in decrypted secrets file")
         if not isinstance(mapping, dict):
             die(f"group '{group}' must map to key/value pairs")
         gmap: dict[str, str] = {}
         for key, val in mapping.items():
+            if not VALID_KEY_RE.fullmatch(key):
+                die(f"invalid key name in group '{group}'")
             if not isinstance(val, str):
-                val = str(val) if val is not None else ""
+                die(f"value for {group}.{key} must be a string")
+            if "\x00" in val:
+                die(f"value for {group}.{key} contains a NUL byte")
             if key in flat:
                 prev_group, _ = flat[key]
                 die(f"duplicate key '{key}' found in groups '{prev_group}' and '{group}'")
@@ -255,100 +308,80 @@ def resolve_targets(
     groups: dict[str, dict[str, str]],
     flat: dict[str, tuple[str, str]],
     links: dict[str, list[str]] | None = None,
+    *,
+    offline_links=(),
+    via=None,
 ) -> dict[str, str]:
     tokens = [tok.strip() for tok in spec.split(",")]
-    if not spec.strip() or any(not tok for tok in tokens):
+    if any(not tok for tok in tokens):
         die(f"invalid target specification: {spec!r}")
 
-    active_links = links or {}
-    selected: dict[str, str] = {}
+    links = links or {}
+    selected = {}
+    cache = {}
+    paths = {} if via is not None else None
+
+    def expand(group):
+        return expand_group_targets(group, groups, links, cache=cache, paths=paths)
+
     for tok in tokens:
+        group, dot, key = tok.partition(".")
         if tok == "all":
-            for gmap in groups.values():
-                selected.update(gmap)
-        elif "." in tok:
-            group, key = tok.split(".", 1)
-            if group in groups and key in groups[group]:
+            selected.update((k, entry[1]) for k, entry in flat.items())
+            if via is not None:
+                via.update((k, [entry[0]]) for k, entry in flat.items())
+        elif dot:
+            if key in groups.get(group, {}):
                 selected[key] = groups[group][key]
-            elif group in active_links:
-                expanded = expand_group_targets(group, groups, active_links)
-                if key not in expanded:
-                    die(f"unknown secret target: {tok}")
-                selected[key] = expanded[key]
+                if via is not None:
+                    via[key] = [group]
+            elif group in links and key in expand(group):
+                selected[key] = cache[group][key]
+                if via is not None:
+                    via[key] = paths[group, key]
+            elif group in offline_links and key in flat:
+                selected[key] = flat[key][1]
             else:
                 die(f"unknown secret target: {tok}")
-        elif tok in groups or tok in active_links:
-            selected.update(expand_group_targets(tok, groups, active_links))
+        elif tok in groups or tok in links:
+            entries = expand(tok)
+            selected.update(entries)
+            if via is not None:
+                via.update((k, paths[tok, k]) for k in entries)
+        elif tok in offline_links:
+            continue
         elif tok in flat:
-            _, val = flat[tok]
-            selected[tok] = val
+            selected[tok] = flat[tok][1]
+            if via is not None:
+                via[tok] = [flat[tok][0]]
         else:
             die(f"unknown group or key: {tok}")
-
     return selected
 
 
-def resolve_meta_keys(
-    spec: str,
-    meta: dict[str, list[tuple[str, str]]],
-    links: dict[str, list[str]] | None = None,
-    link_groups: set[str] | None = None,
-) -> list[str]:
-    tokens = [tok.strip() for tok in spec.split(",")]
-    if not spec.strip() or any(not tok for tok in tokens):
-        die(f"invalid target specification: {spec!r}")
+def resolve_meta_keys(spec, meta, links=None, link_groups=None):
+    groups = {g: {k: k for k, _ in entries} for g, entries in meta.items()}
+    flat = {k: (g, k) for g, keys in groups.items() for k in keys}
+    offline = (link_groups or ()) if links is None else ()
+    return list(resolve_targets(spec, groups, flat, links, offline_links=offline))
 
-    group_keys: dict[str, list[str]] = {
-        grp: [k for k, _ in items] for grp, items in meta.items()
-    }
-    flat_keys: set[str] = {k for keys in group_keys.values() for k in keys}
-    active_links = links or {}
-    raw_link_set = link_groups or set()
-    meta_map = (
-        {grp: {k: k for k in keys} for grp, keys in group_keys.items()}
-        if active_links
-        else {}
-    )
 
-    selected: list[str] = []
-    for tok in tokens:
-        if tok == "all":
-            for keys in group_keys.values():
-                selected.extend(keys)
-        elif "." in tok:
-            group, key = tok.split(".", 1)
-            if group in group_keys and key in group_keys[group]:
-                selected.append(key)
-            elif group in active_links:
-                expanded = expand_group_targets(group, meta_map, active_links)
-                if key not in expanded:
-                    die(f"unknown secret target: {tok}")
-                selected.append(key)
-            elif group in raw_link_set and key in flat_keys:
-                selected.append(key)
-            else:
-                die(f"unknown secret target: {tok}")
-        elif tok in group_keys or tok in active_links:
-            if active_links:
-                selected.extend(expand_group_targets(tok, meta_map, active_links).keys())
-            else:
-                selected.extend(group_keys[tok])
-        elif tok in raw_link_set:
-            continue
-        elif tok in flat_keys:
-            selected.append(tok)
-        else:
-            die(f"unknown group or key: {tok}")
-
-    return list(dict.fromkeys(selected))
+def load_selected(spec, *, strict=False):
+    groups, flat, expires, links = decrypt_all(get_sec_file())
+    selected = resolve_targets(spec, groups, flat, links)
+    active, skipped = filter_expired_selected(selected, expires)
+    if strict and (skipped or not active or not all(active.values())):
+        die("strict mode requires a non-empty selection with all keys active and non-empty", code=2)
+    return flat, active
 
 
 def build_scoped_env(
     flat: dict[str, tuple[str, str]],
     selected: dict[str, str],
 ) -> dict[str, str]:
-    """Return an environment with all other managed secrets scrubbed and only selected keys set."""
+    """Remove inherited inline age credentials and managed keys before applying the selection."""
     child_env = os.environ.copy()
+    child_env.pop("SOPS_AGE_KEY", None)
     for k in flat:
         child_env.pop(k, None)
     child_env.update(selected)
@@ -376,8 +409,7 @@ def cmd_init(args) -> int:
     age_key_file = get_age_key_file()
     sops_cfg = sec_file.parent / ".sops.yaml"
 
-    sec_file.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(sec_file.parent, 0o700)
+    sec_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     if not age_key_file.exists():
         generate_age_keypair(age_key_file)
@@ -460,6 +492,34 @@ def cmd_init(args) -> int:
     return 0
 
 
+def cmd_explain(args) -> int:
+    import json
+    from datetime import datetime, timezone
+
+    groups, flat, expires, links = decrypt_all(get_sec_file())
+    via = {}
+    selected = resolve_targets(args.targets, groups, flat, links, via=via)
+    now = datetime.now(timezone.utc)
+    rows = []
+    for key in selected:
+        expired = key in expires and is_expired_iso(expires[key], now)
+        row = {"key": key, "source": flat[key][0], "via": via[key],
+               "status": "expired" if expired else "active"}
+        if key in expires and parse_iso_utc(expires[key]) is not None:
+            row["expires_at"] = expires[key]
+        rows.append(row)
+    active = sum(row["status"] == "active" for row in rows)
+    skipped = len(rows) - active
+    if args.json:
+        print(json.dumps({"keys": rows, "active": active, "skipped": skipped}, indent=2))
+    else:
+        print("KEY\tSOURCE\tVIA\tSTATUS")
+        for row in rows:
+            print(row["key"], row["source"], " -> ".join(row["via"]), row["status"], sep="\t")
+        print(f"Selected: {active} active, {skipped} skipped")
+    return 0
+
+
 def cmd_ls(args) -> int:
     import json
     import shutil
@@ -469,14 +529,21 @@ def cmd_ls(args) -> int:
     if not sec_file.exists():
         die(f"secrets file not found: {sec_file}")
 
-    meta: dict[str, list[tuple[str, str]]] | None = None
+    filtering = args.expired or args.expires_within is not None
+    if filtering and args.no_decrypt:
+        die("expiry filters require decryption", code=2)
+    within = None
+    if args.expires_within is not None:
+        within = parse_duration(args.expires_within)
+        if within is None:
+            die("--expires-within requires a positive duration such as 7d", code=2)
     expires: dict[str, str] = {}
     links: dict[str, list[str]] = {}
     decrypted_extras = False
     if (
         not args.no_decrypt
         and shutil.which("sops")
-        and ("SOPS_AGE_KEY" in os.environ or get_age_key_file().exists())
+        and (os.environ.get("SOPS_AGE_KEY") or get_age_key_file().exists())
     ):
         proc = subprocess.run(
             ["sops", "--decrypt", "--output-type", "yaml", str(sec_file)],
@@ -485,13 +552,14 @@ def cmd_ls(args) -> int:
             text=True,
         )
         if proc.returncode == 0:
-            meta, expires, links = parse_yaml_meta_and_extras_text(proc.stdout)
+            meta, expires, links, sections = _parse_yaml_metadata(proc.stdout)
+            raw_link_groups = sections[LINKS_SECTION]
             decrypted_extras = True
 
-    if meta is None:
-        meta = parse_yaml_meta(sec_file)
-
-    raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+    if not decrypted_extras:
+        if filtering:
+            die("cannot decrypt expiry information")
+        meta, raw_link_groups = read_metadata(sec_file)
     all_groups = list(
         dict.fromkeys([*meta.keys(), *links.keys(), *raw_link_groups])
     )
@@ -508,6 +576,21 @@ def cmd_ls(args) -> int:
         from datetime import datetime, timezone
 
         now_utc = datetime.now(timezone.utc)
+
+    if filtering:
+        matching = set()
+        for key, value in expires.items():
+            dt = parse_iso_utc(value)
+            if dt is not None and (dt <= now_utc if args.expired else now_utc < dt and dt - now_utc <= within):
+                matching.add(key)
+        if args.group:
+            # A scoped listing includes keys inherited through any number of links.
+            names = {g: {k: desc for k, desc in entries} for g, entries in meta.items()}
+            expanded = expand_group_targets(args.group, names, links)
+            meta = {args.group: list(expanded.items())}
+        meta = {g: [(k, d) for k, d in meta.get(g, []) if k in matching] for g in display_groups}
+        display_groups = [g for g in display_groups if meta[g]]
+        links = {}
 
     if args.json:
         groups_payload: dict[str, list[dict[str, object]]] = {}
@@ -574,14 +657,9 @@ def cmd_ls(args) -> int:
 
 
 def cmd_edit(_args) -> int:
-    import shutil
+    from .transaction import commit_changes
 
-    sec_file = get_sec_file()
-    if not shutil.which("sops"):
-        die("sops binary not found in PATH")
-    if not sec_file.exists():
-        die(f"secrets file not found: {sec_file}")
-    os.execvpe("sops", ["sops", str(sec_file)], sops_env())
+    commit_changes(get_sec_file())
     return 0
 
 
@@ -597,12 +675,12 @@ def cmd_check(_args) -> int:
     if not shutil.which("sops"):
         errors.append("sops binary not found in PATH")
 
-    if not age_key_file.exists():
-        errors.append(f"age key file missing: {age_key_file}")
-    else:
+    if age_key_file.exists():
         mode = stat.S_IMODE(age_key_file.stat().st_mode)
         if mode != 0o600:
             errors.append(f"age key file permissions must be 0600, got {oct(mode)}: {age_key_file}")
+    elif not os.environ.get("SOPS_AGE_KEY"):
+        errors.append(f"age key file missing: {age_key_file}")
 
     if not sops_cfg.exists():
         errors.append(f"sops config missing: {sops_cfg}")
@@ -619,13 +697,13 @@ def cmd_check(_args) -> int:
             print(f"sec check: ERROR: {err}", file=sys.stderr)
         return 1
 
-    meta = parse_yaml_meta(sec_file)
+    meta, _, _, section_keys = _parse_yaml_metadata(sec_file.read_text(encoding="utf-8"))
     groups, flat, expires, links = decrypt_all(sec_file)
 
     for grp, mapping in groups.items():
         for k, v in mapping.items():
-            if not isinstance(v, str) or not v:
-                errors.append(f"empty or non-string value for {grp}.{k}")
+            if not v:
+                errors.append(f"empty value for {grp}.{k}")
 
     meta_groups = {g: [k for k, _ in items] for g, items in meta.items()}
     dec_groups = {g: list(mapping.keys()) for g, mapping in groups.items()}
@@ -640,13 +718,13 @@ def cmd_check(_args) -> int:
                     f"key mismatch in group '{g}': metadata={meta_groups[g]} vs decrypted={dec_groups[g]}"
                 )
 
-    raw_exp_keys = parse_raw_expiry_keys(sec_file)
+    raw_exp_keys = set(section_keys[EXPIRES_SECTION])
     if raw_exp_keys != set(expires.keys()):
         errors.append(
             f"plaintext expiry keys {sorted(raw_exp_keys)} != decrypted expiry keys {sorted(expires.keys())}"
         )
 
-    raw_link_groups = parse_raw_section_keys(sec_file, LINKS_SECTION)
+    raw_link_groups = set(section_keys[LINKS_SECTION])
     if raw_link_groups != set(links.keys()):
         errors.append(
             f"plaintext link groups {sorted(raw_link_groups)} != decrypted link groups {sorted(links.keys())}"
@@ -663,7 +741,7 @@ def cmd_check(_args) -> int:
             if k not in flat:
                 errors.append(f"orphaned expiration entry in {EXPIRES_SECTION}: {k}")
             elif parse_iso_utc(exp_iso) is None:
-                errors.append(f"invalid expiration timestamp for {k}: {exp_iso!r}")
+                errors.append(f"invalid expiration timestamp for {k}")
             elif is_expired_iso(exp_iso, now_utc):
                 expired_count += 1
 
