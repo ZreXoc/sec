@@ -18,6 +18,7 @@ from .common import (
     get_sec_file,
     sops_env,
 )
+from .deps import confirm_install, find_tool, require_tool
 from .expiry import (
     filter_expired_selected,
     format_expiry_tag,
@@ -33,12 +34,12 @@ from .links import (
 
 
 def extract_age_public_key(age_key_file) -> str:
-    import shutil
     import subprocess
 
-    if shutil.which("age-keygen"):
+    keygen = find_tool("age-keygen")
+    if keygen:
         proc = subprocess.run(
-            ["age-keygen", "-y", str(age_key_file)],
+            [keygen, "-y", str(age_key_file)],
             capture_output=True,
             text=True,
         )
@@ -50,27 +51,24 @@ def extract_age_public_key(age_key_file) -> str:
     if m:
         return m.group(1)
 
-    die(f"could not derive age public key from {age_key_file} (install 'age')")
+    die(f"could not derive age public key from {age_key_file} (try 'sec deps install age-keygen')")
     return ""
 
 
 def generate_age_keypair(age_key_file) -> None:
     import pathlib
-    import shutil
     import subprocess
     import tempfile
 
     age_key_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    if not shutil.which("age-keygen"):
-        die("'age-keygen' not found in PATH; install 'age' first")
-        return
+    keygen = require_tool("age-keygen")
 
     with tempfile.TemporaryDirectory(dir=age_key_file.parent) as tmpdir:
         os.chmod(tmpdir, 0o700)
         tmp_key = pathlib.Path(tmpdir) / "keys.txt"
         proc = subprocess.run(
-            ["age-keygen", "-o", str(tmp_key)],
+            [keygen, "-o", str(tmp_key)],
             capture_output=True,
             text=True,
         )
@@ -223,16 +221,14 @@ def decrypt_all(
     dict[str, list[str]],
 ]:
     import json
-    import shutil
     import subprocess
 
-    if not shutil.which("sops"):
-        die("sops binary not found in PATH")
+    sops = require_tool("sops")
     if not os.path.exists(sec_file):
         die(f"secrets file not found: {sec_file}")
 
     proc = subprocess.run(
-        ["sops", "--decrypt", "--output-type", "json", str(sec_file)],
+        [sops, "--decrypt", "--output-type", "json", str(sec_file)],
         env=sops_env(),
         capture_output=True,
         text=True,
@@ -398,16 +394,20 @@ def split_run_command(remainder: list[str]) -> list[str]:
 
 def cmd_init(args) -> int:
     import pathlib
-    import shutil
     import subprocess
     import tempfile
-
-    if not shutil.which("sops"):
-        die("sops binary not found in PATH")
 
     sec_file = get_sec_file()
     age_key_file = get_age_key_file()
     sops_cfg = sec_file.parent / ".sops.yaml"
+
+    missing = [] if find_tool("sops") else ["sops"]
+    if not find_tool("age-keygen") and (
+        not age_key_file.exists() or not AGE_PUB_RE.search(age_key_file.read_text(encoding="utf-8"))
+    ):
+        missing.append("age-keygen")
+    confirm_install(missing)
+    sops = require_tool("sops")
 
     sec_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -447,7 +447,7 @@ def cmd_init(args) -> int:
             os.chmod(tmp_in, 0o600)
             proc = subprocess.run(
                 [
-                    "sops",
+                    sops,
                     "--config",
                     str(sops_cfg),
                     "--encrypt",
@@ -522,7 +522,6 @@ def cmd_explain(args) -> int:
 
 def cmd_ls(args) -> int:
     import json
-    import shutil
     import subprocess
 
     sec_file = get_sec_file()
@@ -542,11 +541,11 @@ def cmd_ls(args) -> int:
     decrypted_extras = False
     if (
         not args.no_decrypt
-        and shutil.which("sops")
+        and (sops := find_tool("sops"))
         and (os.environ.get("SOPS_AGE_KEY") or get_age_key_file().exists())
     ):
         proc = subprocess.run(
-            ["sops", "--decrypt", "--output-type", "yaml", str(sec_file)],
+            [sops, "--decrypt", "--output-type", "yaml", str(sec_file)],
             env=sops_env(),
             capture_output=True,
             text=True,
@@ -664,7 +663,6 @@ def cmd_edit(_args) -> int:
 
 
 def cmd_check(_args) -> int:
-    import shutil
     import stat
 
     errors: list[str] = []
@@ -672,8 +670,8 @@ def cmd_check(_args) -> int:
     age_key_file = get_age_key_file()
     sops_cfg = sec_file.parent / ".sops.yaml"
 
-    if not shutil.which("sops"):
-        errors.append("sops binary not found in PATH")
+    if not find_tool("sops"):
+        errors.append("sops not found; run 'sec deps install sops'")
 
     if age_key_file.exists():
         mode = stat.S_IMODE(age_key_file.stat().st_mode)

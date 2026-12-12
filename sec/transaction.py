@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .common import die, get_sec_file, sops_env
+from .deps import require_tool
 from .expiry import parse_iso_utc
 from .links import find_link_errors
 from .store import decrypt_all
@@ -43,7 +44,7 @@ def commit_changes(sec_file, changes=None, comments=None):
         shutil.copyfile(path, staged)
         staged.chmod(0o600)
         if changes is None:
-            rc = subprocess.call(["sops", str(staged)], env=sops_env())
+            rc = subprocess.call([require_tool("sops"), str(staged)], env=sops_env())
             if rc == 200:
                 return
             if rc:

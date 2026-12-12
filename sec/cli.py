@@ -32,6 +32,11 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
+    p_deps = sub.add_parser("deps", help="Show dependency paths or install missing tools without sudo")
+    p_deps.add_argument("action", nargs="?", choices=["install"], help="Download missing tools for this user")
+    p_deps.add_argument("tool", nargs="?", choices=["sops", "age-keygen"], help="Install only this tool")
+    p_deps.set_defaults(func=_lazy("deps", "cmd_deps"))
+
     p_init = sub.add_parser("init", help="Initialize age keypair, .sops.yaml, and encrypted secrets file")
     p_init.add_argument("--force", action="store_true", help="Overwrite .sops.yaml and secrets file (keeps existing age key)")
     p_init.set_defaults(func=_lazy("store", "cmd_init"))

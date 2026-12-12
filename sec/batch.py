@@ -29,19 +29,18 @@ def apply_changes(
 ) -> None:
     """Edit a staged encrypted YAML file; a None value deletes the named entry."""
     from .common import die, sops_env
+    from .deps import require_tool
 
     env = sops_env()
     env["SOPS_EDITOR"] = shlex.join([sys.executable, "-I", str(Path(__file__).resolve())])
     try:
         proc = subprocess.run(
-            ["sops", "--input-type", "yaml", "--output-type", "yaml", os.path.abspath(sec_file)],
+            [require_tool("sops"), "--input-type", "yaml", "--output-type", "yaml", os.path.abspath(sec_file)],
             input=json.dumps((changes, comments or {})).encode("ascii"),
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except FileNotFoundError:
-        die("'sops' not found in PATH")
     except OSError:
         die("failed to launch sops batch editor")
     if proc.returncode not in (0, 200):  # 200: editor left the file unchanged

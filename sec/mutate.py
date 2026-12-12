@@ -14,6 +14,7 @@ from .common import (
     die,
     get_sec_file,
 )
+from .deps import require_tool
 from .expiry import is_expired_iso, parse_expires_spec
 from .links import expand_group_targets, find_link_cycle, format_link_value, prune_dangling_links
 from .store import decrypt_all, read_metadata
@@ -31,7 +32,6 @@ def _key_owners(sec_file, group):
 
 def cmd_set(args) -> int:
     import getpass
-    import shutil
     from datetime import datetime, timezone
 
     sec_file = get_sec_file()
@@ -49,8 +49,7 @@ def cmd_set(args) -> int:
     if expires_arg is not None:
         parsed_expiry = parse_expires_spec(expires_arg)
 
-    if not shutil.which("sops"):
-        die("sops binary not found in PATH")
+    require_tool("sops")
     if not sec_file.exists():
         die(f"secrets file not found: {sec_file}")
 
@@ -248,11 +247,9 @@ def parse_env_assignments(text: str, *, strict=False) -> list[tuple[str, str, bo
 
 def cmd_import(args) -> int:
     import pathlib
-    import shutil
 
     group = args.group
-    if not shutil.which("sops"):
-        die("sops binary not found in PATH")
+    require_tool("sops")
 
     sec_file = get_sec_file()
     if not sec_file.exists():

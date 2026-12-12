@@ -418,17 +418,10 @@ fi
 
 manage_install "$MODE" "$REPO_DIR"
 
-_install_hint() {
-  case "$(uname -s 2>/dev/null || echo Unknown)" in
-    Darwin) echo "brew install sops age" ;;
-    *) echo "install 'sops' and 'age' via your package manager (e.g. pacman -S sops age)" ;;
-  esac
-}
-
-if ! command -v sops >/dev/null 2>&1; then
-  echo "Warning: 'sops' is not in PATH. Run: $(_install_hint)" >&2
-elif ! command -v age-keygen >/dev/null 2>&1; then
-  echo "Warning: 'age-keygen' is not in PATH. Install 'age' to generate new keypairs with 'sec init'." >&2
+if ! command -v sops >/dev/null 2>&1 && [ ! -x "$DATA_DIR/bin/sops" ]; then
+  echo "Missing sops. Run 'sec deps install' to install missing tools without sudo." >&2
+elif ! command -v age-keygen >/dev/null 2>&1 && [ ! -x "$DATA_DIR/bin/age-keygen" ]; then
+  echo "For new keypairs, run 'sec deps install age-keygen'." >&2
 fi
 
 case ":${PATH:-}:" in

@@ -14,6 +14,7 @@ from .common import (
     get_age_key_file,
     get_sec_file,
 )
+from .deps import find_tool
 from .store import build_scoped_env, load_selected, read_metadata, resolve_meta_keys
 
 
@@ -119,6 +120,7 @@ _sec_targets() {
 _sec() {
   local -a subcmds targets
   subcmds=(
+    'deps:Show or install private dependencies'
     'init:Initialize age keypair and encrypted secrets file'
     'ls:List groups, keys, and comments'
     'explain:Show selected keys, sources, and status without values'
@@ -167,7 +169,7 @@ _sec_complete() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   subcmd="${COMP_WORDS[1]:-}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "init ls explain set unset link edit get run exec env hook use clear shell shim import check" -- "$cur") )
+    COMPREPLY=( $(compgen -W "deps init ls explain set unset link edit get run exec env hook use clear shell shim import check" -- "$cur") )
     return 0
   fi
   case "$subcmd" in
@@ -299,7 +301,7 @@ def cmd_shim_exec(raw_args: list[str]) -> int:
 
     sec_file = get_sec_file()
     has_age = "SOPS_AGE_KEY" in os.environ or get_age_key_file().exists()
-    if sec_file.is_file() and os.access(sec_file, os.R_OK) and has_age and shutil.which("sops"):
+    if sec_file.is_file() and os.access(sec_file, os.R_OK) and has_age and find_tool("sops"):
         flat, selected = load_selected(target_spec)
         child_env = build_scoped_env(flat, selected)
     else:

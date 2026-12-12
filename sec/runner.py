@@ -11,6 +11,7 @@ from .common import (
     get_age_key_file,
     get_sec_file,
 )
+from .deps import find_tool
 from .store import (
     build_scoped_env,
     decrypt_all,
@@ -211,14 +212,12 @@ def cmd_env(args) -> int:
     sec_file = get_sec_file()
 
     if args.unset:
-        import shutil
-
         spec = ",".join(args.targets) if args.targets else "all"
         meta, raw_link_groups = read_metadata(sec_file)
         links: dict[str, list[str]] | None = None
         if (
             raw_link_groups
-            and shutil.which("sops")
+            and find_tool("sops")
             and ("SOPS_AGE_KEY" in os.environ or get_age_key_file().exists())
         ):
             _, _, _, links = decrypt_all(sec_file)
